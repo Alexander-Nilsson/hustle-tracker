@@ -89,6 +89,36 @@ async fn handle_connection(mut stream: TcpStream, db: Database) -> Result<()> {
         ("GET", "/") | ("GET", "/index.html") => {
             write_response(&mut stream, 200, "text/html; charset=utf-8", DASHBOARD_HTML).await?;
         }
+        ("GET", "/api/bar") => {
+            let (from_ts, to_ts) = range_for_days(1);
+            let sessions = db.get_sessions_in_range(from_ts, to_ts, None).await?;
+            let live = db.get_latest_session().await.unwrap_or(None);
+            let goal_minutes = db.get_daily_goal_minutes().await.unwrap_or(120);
+            let today_minutes = db.get_today_total_minutes().await.unwrap_or(0);
+            let streak = compute_streak(&db, goal_minutes).await;
+            let overview = analytics::build_overview(
+                1,
+                &sessions,
+                live.as_ref(),
+                vec![],
+                goal_minutes,
+                today_minutes,
+                streak,
+            );
+            let payload = serde_json::json!({
+                "active_secs": overview.summary.total_active_secs,
+                "goal_minutes": overview.summary.goal_minutes,
+                "today_minutes": overview.summary.today_minutes,
+                "focus_score": overview.summary.focus_score,
+                "deep_work_secs": overview.summary.deep_work_secs,
+                "streak_days": overview.summary.streak_days,
+                "keystrokes": overview.summary.keystrokes,
+                "current_app": overview.live_session.as_ref().map(|s| s.app_name.clone()).unwrap_or_default(),
+                "project": overview.live_session.as_ref().and_then(|s| s.project.clone()).unwrap_or_default(),
+                "is_afk": overview.live_session.as_ref().map(|s| s.is_afk).unwrap_or(false)
+            });
+            write_response(&mut stream, 200, "application/json", &payload.to_string()).await?;
+        }
         ("GET", "/api/overview") => {
             let days = req
                 .query

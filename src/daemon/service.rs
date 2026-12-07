@@ -188,15 +188,15 @@ impl Daemon {
 
     async fn handle_power_event(&mut self, ev: PowerEvent) -> Result<()> {
         match ev {
-            PowerEvent::Suspending => {
-                log::info!("System suspending — finalizing current session");
+            PowerEvent::Suspending | PowerEvent::Locked => {
+                log::info!("System {:?} — finalizing current session and pausing tracking", ev);
                 self.is_suspended = true;
                 self.finalize_current_session().await;
                 self.current_app.clear();
                 self.current_window = None;
             }
-            PowerEvent::Resumed => {
-                log::info!("System resumed — re-initializing active window tracking");
+            PowerEvent::Resumed | PowerEvent::Unlocked => {
+                log::info!("System {:?} — resuming active window tracking", ev);
                 self.is_suspended = false;
                 self.input.touch();
                 self.last_recorded_idle_secs = 0;
