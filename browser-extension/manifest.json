@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "Hustle Tracker Companion",
+  "version": "1.0.0",
+  "description": "Sends active tab URL & title on tab switch to your local hustle_daemon (127.0.0.1:4242). Zero cloud, zero polling.",
+  "permissions": ["tabs"],
+  "host_permissions": ["http://127.0.0.1:4242/*"],
+  "background": {
+    "service_worker": "background.js",
+    "scripts": ["background.js"]
+  }
+}

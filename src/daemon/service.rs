@@ -17,6 +17,8 @@ use crate::config::settings::Settings;
 use crate::database::connection::Database;
 use crate::models::session::Session;
 use crate::parser;
+use crate::rules;
+use crate::tracker::context;
 use crate::tracker::hyprland::{self, ActiveWindow};
 use crate::tracker::input::{self, InputMetrics};
 use crate::tracker::monitor::AppMonitor;
@@ -137,6 +139,8 @@ impl Daemon {
                             app_name: app,
                             window_title: win,
                             pid: None,
+                            workspace: None,
+                            monitor: None,
                         };
                         if tx.send(ev).await.is_err() {
                             break;
@@ -166,7 +170,20 @@ impl Daemon {
             window_title
         );
 
-        self.switch_session(app_name, window_title, false).await
+        let dev_ctx = win
+            .pid
+            .map(context::inspect_pid_context)
+            .unwrap_or_default();
+
+        self.switch_session(
+            app_name,
+            window_title,
+            false,
+            win.workspace,
+            win.monitor,
+            dev_ctx,
+        )
+        .await
     }
 
     async fn handle_power_event(&mut self, ev: PowerEvent) -> Result<()> {
@@ -232,22 +249,29 @@ impl Daemon {
                     "AFK".to_string(),
                     Some("Away from keyboard".to_string()),
                     true,
+                    None,
+                    None,
+                    context::DevContext::default(),
                 )
                 .await?;
             } else {
                 // Returning from AFK: query active window immediately
-                let (app, win) = if hyprland::is_hyprland() {
-                    match hyprland::query_active_window().await {
-                        Ok(w) => (self.monitor.fix_app_name(w.app_name), w.window_title),
-                        Err(_) => ("Unknown".to_string(), None),
+                if hyprland::is_hyprland() {
+                    if let Ok(w) = hyprland::query_active_window().await {
+                        let app = self.monitor.fix_app_name(w.app_name);
+                        let dev_ctx = w.pid.map(context::inspect_pid_context).unwrap_or_default();
+                        self.switch_session(app, w.window_title, false, w.workspace, w.monitor, dev_ctx).await?;
+                    } else {
+                        self.switch_session("Unknown".to_string(), None, false, None, None, context::DevContext::default()).await?;
                     }
                 } else {
-                    self.monitor
+                    let (app, win) = self
+                        .monitor
                         .get_active_window_info_async()
                         .await
-                        .unwrap_or_else(|_| ("Unknown".to_string(), None))
-                };
-                self.switch_session(app, win, false).await?;
+                        .unwrap_or_else(|_| ("Unknown".to_string(), None));
+                    self.switch_session(app, win, false, None, None, context::DevContext::default()).await?;
+                }
             }
         }
 
@@ -259,6 +283,9 @@ impl Daemon {
         new_app: String,
         window_name: Option<String>,
         is_afk: bool,
+        workspace: Option<String>,
+        monitor: Option<String>,
+        dev_ctx: context::DevContext,
     ) -> Result<()> {
         self.finalize_current_session().await;
 
@@ -270,10 +297,27 @@ impl Daemon {
             start_time,
             category,
             is_afk,
+            workspace,
+            monitor,
+            dev_ctx,
         );
 
         if let Err(e) = self.database.apply_renames_and_categories(&mut session).await {
             log::warn!("Failed to apply renames/categories: {}", e);
+        }
+
+        // Apply user rules (category, project override, productivity score, privacy exclusion)
+        if let Ok(user_rules) = self.database.list_rules().await {
+            let excluded = rules::apply_rules_to_session(&user_rules, &mut session);
+            if excluded {
+                session.window_name = Some("[Redacted]".to_string());
+                session.browser_url = None;
+                session.browser_page_title = None;
+                session.browser_domain = None;
+                session.editor_filename = None;
+                session.editor_filepath = None;
+                session.category = Some("🔒 Private".to_string());
+            }
         }
 
         // Insert immediately so the read-only TUI/Web UI can see the live session
@@ -344,6 +388,7 @@ impl Daemon {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_session(
         &self,
         app_name: String,
@@ -351,6 +396,9 @@ impl Daemon {
         start_time: DateTime<Local>,
         category: String,
         is_afk: bool,
+        workspace: Option<String>,
+        monitor: Option<String>,
+        dev_ctx: context::DevContext,
     ) -> Session {
         let parsed = if let Some(ref win_name) = window_name {
             parser::parse_window_name(&app_name, win_name)
@@ -359,6 +407,16 @@ impl Daemon {
         };
 
         let parsed_json = serde_json::to_value(&parsed).ok();
+        let browser_domain = context::extract_browser_domain(
+            parsed.browser_url.as_deref(),
+            window_name.as_deref(),
+        );
+        let terminal_directory = parsed.terminal_directory.or(dev_ctx.cwd);
+        let terminal_project_name = parsed
+            .terminal_project_name
+            .or_else(|| dev_ctx.git_repo.clone());
+        let default_score =
+            rules::default_productivity_score(Some(&category), browser_domain.as_deref());
 
         Session {
             id: None,
@@ -376,8 +434,8 @@ impl Daemon {
             browser_page_title_category: None,
             terminal_username: parsed.terminal_username,
             terminal_hostname: parsed.terminal_hostname,
-            terminal_directory: parsed.terminal_directory,
-            terminal_project_name: parsed.terminal_project_name,
+            terminal_directory,
+            terminal_project_name,
             terminal_directory_renamed: None,
             terminal_directory_category: None,
             editor_filename: parsed.editor_filename,
@@ -404,6 +462,12 @@ impl Daemon {
             mouse_click_count: Some(0),
             scroll_ticks: Some(0),
             synced_at: None,
+            workspace,
+            monitor,
+            git_repo: dev_ctx.git_repo,
+            git_branch: dev_ctx.git_branch,
+            browser_domain,
+            productivity_score: Some(default_score),
         }
     }
 

@@ -16,6 +16,14 @@ pub struct ActiveWindow {
     pub app_name: String,
     pub window_title: Option<String>,
     pub pid: Option<u64>,
+    pub workspace: Option<String>,
+    pub monitor: Option<String>,
+}
+
+#[derive(serde::Deserialize, Debug, Default)]
+struct HyprlandWorkspace {
+    #[serde(default)]
+    name: String,
 }
 
 #[derive(serde::Deserialize, Debug)]
@@ -26,6 +34,10 @@ struct HyprlandActiveWindowJson {
     title: String,
     #[serde(default)]
     pid: Option<i64>,
+    #[serde(default)]
+    workspace: Option<HyprlandWorkspace>,
+    #[serde(default)]
+    monitor: Option<i64>,
 }
 
 pub fn is_hyprland() -> bool {
@@ -81,10 +93,18 @@ pub async fn query_active_window() -> Result<ActiveWindow> {
     };
     let pid = parsed.pid.and_then(|p| if p > 0 { Some(p as u64) } else { None });
 
+    let workspace = parsed
+        .workspace
+        .map(|w| w.name)
+        .filter(|s| !s.is_empty());
+    let monitor = parsed.monitor.map(|m| format!("monitor-{}", m));
+
     Ok(ActiveWindow {
         app_name: parsed.class,
         window_title,
         pid,
+        workspace,
+        monitor,
     })
 }
 
@@ -129,14 +149,20 @@ async fn run_event_stream(tx: &mpsc::Sender<ActiveWindow>) -> Result<()> {
         if let Some(payload) = line.strip_prefix("activewindow>>") {
             if let Some((class, title)) = payload.split_once(',') {
                 if !class.is_empty() {
-                    let window = ActiveWindow {
-                        app_name: class.to_string(),
-                        window_title: if title.is_empty() {
-                            None
-                        } else {
-                            Some(title.to_string())
+                    // Enrich with pid, workspace, monitor via fast Unix socket query (no subprocess)
+                    let window = match query_active_window().await {
+                        Ok(full) => full,
+                        Err(_) => ActiveWindow {
+                            app_name: class.to_string(),
+                            window_title: if title.is_empty() {
+                                None
+                            } else {
+                                Some(title.to_string())
+                            },
+                            pid: None,
+                            workspace: None,
+                            monitor: None,
                         },
-                        pid: None,
                     };
                     if tx.send(window).await.is_err() {
                         return Ok(());

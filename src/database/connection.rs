@@ -6,6 +6,7 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use crate::models::session::Session;
+use crate::rules::{self, Rule};
 
 const SCHEMA_SQL: &str = include_str!("migrations/20260101000000_sqlite_schema.sql");
 
@@ -21,8 +22,18 @@ const SESSION_COLUMNS: &str = r#"
     tmux_window_name_renamed, tmux_window_name_category,
     ide_project_name, ide_file_open, ide_workspace,
     parsed_data, parsing_success, is_afk, is_idle, idle_accumulation_secs,
-    keystroke_count, backspace_count, mouse_click_count, scroll_ticks, synced_at
+    keystroke_count, backspace_count, mouse_click_count, scroll_ticks, synced_at,
+    workspace, monitor, git_repo, git_branch, browser_domain, productivity_score
 "#;
+
+#[derive(Debug, Clone, sqlx::FromRow, serde::Serialize, serde::Deserialize)]
+pub struct DeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub os: String,
+    pub created_at: String,
+    pub last_seen_at: String,
+}
 
 /// Embedded SQLite (WAL mode) database wrapper shared by the daemon, TUI, and web UI.
 #[derive(Clone)]
@@ -50,8 +61,30 @@ impl Database {
         sqlx::query("PRAGMA cache_size = -4000;").execute(&pool).await?; // ~4MB page cache
 
         sqlx::raw_sql(SCHEMA_SQL).execute(&pool).await?;
+        Self::ensure_phase2_columns(&pool).await?;
 
         Ok(Self { pool })
+    }
+
+    async fn ensure_phase2_columns(pool: &SqlitePool) -> Result<()> {
+        let cols: Vec<(i64, String)> = sqlx::query_as("SELECT cid, name FROM pragma_table_info('sessions')")
+            .fetch_all(pool)
+            .await?;
+        let existing: std::collections::HashSet<String> = cols.into_iter().map(|(_, n)| n).collect();
+        let additions = [
+            ("workspace", "ALTER TABLE sessions ADD COLUMN workspace TEXT"),
+            ("monitor", "ALTER TABLE sessions ADD COLUMN monitor TEXT"),
+            ("git_repo", "ALTER TABLE sessions ADD COLUMN git_repo TEXT"),
+            ("git_branch", "ALTER TABLE sessions ADD COLUMN git_branch TEXT"),
+            ("browser_domain", "ALTER TABLE sessions ADD COLUMN browser_domain TEXT"),
+            ("productivity_score", "ALTER TABLE sessions ADD COLUMN productivity_score INTEGER DEFAULT 0"),
+        ];
+        for (name, stmt) in additions {
+            if !existing.contains(name) {
+                sqlx::query(stmt).execute(pool).await?;
+            }
+        }
+        Ok(())
     }
 
     pub fn pool(&self) -> &SqlitePool {
@@ -99,7 +132,8 @@ impl Database {
                 tmux_window_name_renamed, tmux_window_name_category,
                 ide_project_name, ide_file_open, ide_workspace,
                 parsed_data, parsing_success, is_afk, is_idle, idle_accumulation_secs,
-                keystroke_count, backspace_count, mouse_click_count, scroll_ticks, synced_at
+                keystroke_count, backspace_count, mouse_click_count, scroll_ticks, synced_at,
+                workspace, monitor, git_repo, git_branch, browser_domain, productivity_score
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                 ?9, ?10, ?11, ?12, ?13,
@@ -108,7 +142,8 @@ impl Database {
                 ?26, ?27, ?28, ?29, ?30,
                 ?31, ?32, ?33,
                 ?34, ?35, ?36, ?37, ?38,
-                ?39, ?40, ?41, ?42, ?43
+                ?39, ?40, ?41, ?42, ?43,
+                ?44, ?45, ?46, ?47, ?48, ?49
             )
             "#,
         )
@@ -155,6 +190,12 @@ impl Database {
         .bind(session.mouse_click_count)
         .bind(session.scroll_ticks)
         .bind(session.synced_at)
+        .bind(&session.workspace)
+        .bind(&session.monitor)
+        .bind(&session.git_repo)
+        .bind(&session.git_branch)
+        .bind(&session.browser_domain)
+        .bind(session.productivity_score)
         .execute(&self.pool)
         .await?;
 
@@ -181,8 +222,10 @@ impl Database {
                 ide_project_name = ?27, ide_file_open = ?28, ide_workspace = ?29,
                 parsed_data = ?30, parsing_success = ?31, is_afk = ?32, is_idle = ?33, idle_accumulation_secs = ?34,
                 keystroke_count = ?35, backspace_count = ?36,
-                mouse_click_count = ?37, scroll_ticks = ?38, synced_at = NULL
-            WHERE id = ?39
+                mouse_click_count = ?37, scroll_ticks = ?38, synced_at = NULL,
+                workspace = ?39, monitor = ?40, git_repo = ?41, git_branch = ?42,
+                browser_domain = ?43, productivity_score = ?44
+            WHERE id = ?45
             "#,
         )
         .bind(&session.app_name)
@@ -223,6 +266,12 @@ impl Database {
         .bind(session.backspace_count)
         .bind(session.mouse_click_count)
         .bind(session.scroll_ticks)
+        .bind(&session.workspace)
+        .bind(&session.monitor)
+        .bind(&session.git_repo)
+        .bind(&session.git_branch)
+        .bind(&session.browser_domain)
+        .bind(session.productivity_score)
         .bind(id)
         .execute(&self.pool)
         .await?;
@@ -603,6 +652,153 @@ impl Database {
         .fetch_all(&self.pool)
         .await?;
         Ok(categories.into_iter().map(|(c,)| c).collect())
+    }
+
+    pub async fn list_devices(&self) -> Result<Vec<DeviceInfo>> {
+        let rows = sqlx::query_as::<_, DeviceInfo>(
+            "SELECT id, name, os, created_at, last_seen_at FROM devices ORDER BY last_seen_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn get_sessions_in_range(
+        &self,
+        from_ts: i64,
+        to_ts: i64,
+        device_id: Option<&str>,
+    ) -> Result<Vec<Session>> {
+        if let Some(dev) = device_id {
+            let query = format!(
+                "SELECT {} FROM sessions \
+                 WHERE start_time_ts >= ?1 AND start_time_ts <= ?2 AND device_id = ?3 \
+                 ORDER BY start_time_ts DESC, id DESC",
+                SESSION_COLUMNS
+            );
+            let rows = sqlx::query_as::<_, Session>(&query)
+                .bind(from_ts)
+                .bind(to_ts)
+                .bind(dev)
+                .fetch_all(&self.pool)
+                .await?;
+            Ok(rows)
+        } else {
+            let query = format!(
+                "SELECT {} FROM sessions \
+                 WHERE start_time_ts >= ?1 AND start_time_ts <= ?2 \
+                 ORDER BY start_time_ts DESC, id DESC",
+                SESSION_COLUMNS
+            );
+            let rows = sqlx::query_as::<_, Session>(&query)
+                .bind(from_ts)
+                .bind(to_ts)
+                .fetch_all(&self.pool)
+                .await?;
+            Ok(rows)
+        }
+    }
+
+    pub async fn list_rules(&self) -> Result<Vec<Rule>> {
+        let rows = sqlx::query_as::<_, Rule>(
+            "SELECT id, name, priority, match_field, match_pattern, is_regex, \
+             category, project_override, productivity_score, is_excluded \
+             FROM rules ORDER BY priority DESC, id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn create_rule(&self, rule: &Rule) -> Result<i64> {
+        let res = sqlx::query(
+            "INSERT INTO rules (name, priority, match_field, match_pattern, is_regex, \
+             category, project_override, productivity_score, is_excluded) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )
+        .bind(&rule.name)
+        .bind(rule.priority)
+        .bind(&rule.match_field)
+        .bind(&rule.match_pattern)
+        .bind(rule.is_regex)
+        .bind(&rule.category)
+        .bind(&rule.project_override)
+        .bind(rule.productivity_score)
+        .bind(rule.is_excluded)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.last_insert_rowid())
+    }
+
+    pub async fn delete_rule(&self, id: i64) -> Result<()> {
+        sqlx::query("DELETE FROM rules WHERE id = ?1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Retroactively re-apply all user rules to stored sessions. Returns number of updated rows.
+    pub async fn apply_rules_to_all_sessions(&self) -> Result<u64> {
+        let rules = self.list_rules().await?;
+        let query = format!("SELECT {} FROM sessions", SESSION_COLUMNS);
+        let sessions = sqlx::query_as::<_, Session>(&query)
+            .fetch_all(&self.pool)
+            .await?;
+
+        let mut updated = 0u64;
+        for mut sess in sessions {
+            let orig_cat = sess.category.clone();
+            let orig_proj = sess.terminal_project_name.clone();
+            let orig_score = sess.productivity_score;
+
+            let _excluded = rules::apply_rules_to_session(&rules, &mut sess);
+            if sess.category != orig_cat
+                || sess.terminal_project_name != orig_proj
+                || sess.productivity_score != orig_score
+            {
+                if let Some(id) = sess.id {
+                    sqlx::query(
+                        "UPDATE sessions SET category = ?1, terminal_project_name = ?2, \
+                         productivity_score = ?3 WHERE id = ?4",
+                    )
+                    .bind(&sess.category)
+                    .bind(&sess.terminal_project_name)
+                    .bind(sess.productivity_score)
+                    .bind(id)
+                    .execute(&self.pool)
+                    .await?;
+                    updated += 1;
+                }
+            }
+        }
+        Ok(updated)
+    }
+
+    /// Enrich the latest active browser session with exact URL/domain from the browser extension.
+    pub async fn update_latest_browser_context(
+        &self,
+        url: &str,
+        domain: Option<&str>,
+        title: Option<&str>,
+    ) -> Result<()> {
+        if let Some(latest) = self.get_latest_session().await? {
+            if let Some(id) = latest.id {
+                sqlx::query(
+                    "UPDATE sessions SET browser_url = ?1, \
+                     browser_domain = COALESCE(?2, browser_domain), \
+                     browser_page_title = COALESCE(?3, browser_page_title) \
+                     WHERE id = ?4",
+                )
+                .bind(url)
+                .bind(domain)
+                .bind(title)
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+            }
+        }
+        Ok(())
     }
 
     fn local_day_start_ts(days_ago: i64) -> i64 {

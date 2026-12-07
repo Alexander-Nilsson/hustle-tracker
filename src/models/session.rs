@@ -73,4 +73,12 @@ pub struct Session {
 
     // Multi-device sync watermark (UTC epoch seconds, NULL = not yet synced)
     pub synced_at: Option<i64>,
+
+    // Rich environment & productivity context (Phase 2)
+    pub workspace: Option<String>,
+    pub monitor: Option<String>,
+    pub git_repo: Option<String>,
+    pub git_branch: Option<String>,
+    pub browser_domain: Option<String>,
+    pub productivity_score: Option<i32>,
 }

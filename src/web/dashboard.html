@@ -1,0 +1,605 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Hustle Tracker — Dashboard</title>
+<style>
+  :root {
+    --bg: #0d1017;
+    --surface: #151924;
+    --surface-2: #1c2231;
+    --border: #262e42;
+    --text: #e6eaf2;
+    --muted: #8b95ad;
+    --accent: #7c6af7;
+    --green: #34d399;
+    --yellow: #fbbf24;
+    --blue: #60a5fa;
+    --pink: #f472b6;
+    --cyan: #22d3ee;
+    --red: #f87171;
+    --orange: #fb923c;
+    --radius: 12px;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.45;
+    min-height: 100vh;
+  }
+  header {
+    position: sticky; top: 0; z-index: 20;
+    background: rgba(13, 16, 23, 0.9);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+    padding: 14px 24px;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 16px; justify-content: space-between;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .brand h1 { font-size: 17px; font-weight: 700; letter-spacing: -0.02em; }
+  .live-pill {
+    display: inline-flex; align-items: center; gap: 8px;
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 999px; padding: 5px 12px; font-size: 12px; color: var(--muted);
+    max-width: 440px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); flex-shrink: 0; box-shadow: 0 0 8px var(--green); }
+  .dot.afk { background: var(--yellow); box-shadow: 0 0 8px var(--yellow); }
+  .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .seg { display: inline-flex; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 2px; }
+  .seg button {
+    background: transparent; border: none; color: var(--muted); padding: 6px 12px;
+    border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .seg button.active { background: var(--accent); color: #fff; }
+  select, input, button.btn {
+    background: var(--surface); border: 1px solid var(--border); color: var(--text);
+    border-radius: 8px; padding: 7px 12px; font-size: 12px; outline: none;
+  }
+  button.btn { cursor: pointer; font-weight: 600; }
+  button.btn:hover { border-color: var(--accent); }
+  button.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.btn.danger { color: var(--red); }
+
+  nav.tabs {
+    display: flex; gap: 6px; padding: 12px 24px 0; border-bottom: 1px solid var(--border);
+  }
+  nav.tabs button {
+    background: transparent; border: none; border-bottom: 2px solid transparent;
+    color: var(--muted); padding: 10px 14px; font-size: 13px; font-weight: 600; cursor: pointer;
+  }
+  nav.tabs button.active { color: var(--text); border-bottom-color: var(--accent); }
+
+  main { max-width: 1400px; margin: 0 auto; padding: 20px 24px 48px; }
+  .tab-panel { display: none; }
+  .tab-panel.active { display: block; }
+
+  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; margin-bottom: 20px; }
+  .card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 16px 18px;
+  }
+  .kpi-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); font-weight: 600; }
+  .kpi-value { font-size: 26px; font-weight: 700; margin-top: 6px; letter-spacing: -0.02em; }
+  .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .progress { height: 6px; background: var(--surface-2); border-radius: 99px; overflow: hidden; margin-top: 8px; }
+  .progress > div { height: 100%; background: linear-gradient(90deg, var(--accent), var(--green)); transition: width 0.3s; }
+
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; margin-bottom: 18px; }
+  .section-title { font-size: 13px; font-weight: 700; margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center; }
+  .section-title span.hint { font-size: 11px; color: var(--muted); font-weight: 500; }
+
+  /* Timeline */
+  .timeline-bar {
+    display: flex; height: 34px; border-radius: 8px; overflow: hidden;
+    background: var(--surface-2); border: 1px solid var(--border); position: relative;
+  }
+  .timeline-slice { height: 100%; min-width: 2px; cursor: pointer; transition: opacity 0.15s; }
+  .timeline-slice:hover { opacity: 0.8; outline: 1px solid #fff; }
+  .tooltip {
+    margin-top: 8px; font-size: 12px; color: var(--muted); min-height: 18px;
+  }
+
+  /* Hourly bar chart */
+  .hourly-chart { display: grid; grid-template-columns: repeat(24, 1fr); gap: 4px; height: 140px; align-items: end; padding-top: 8px; }
+  .hour-col { display: flex; flex-direction: column; align-items: center; height: 100%; justify-content: flex-end; gap: 4px; }
+  .hour-stack { width: 100%; display: flex; flex-direction: column-reverse; border-radius: 4px 4px 0 0; overflow: hidden; min-height: 2px; background: var(--surface-2); }
+  .hour-label { font-size: 10px; color: var(--muted); }
+
+  /* Horizontal bars */
+  .bar-list { display: flex; flex-direction: column; gap: 10px; }
+  .bar-row { display: flex; flex-direction: column; gap: 4px; }
+  .bar-meta { display: flex; justify-content: space-between; font-size: 12px; gap: 8px; }
+  .bar-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .bar-val { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .bar-track { height: 7px; background: var(--surface-2); border-radius: 99px; overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 99px; }
+
+  /* Heatmap */
+  .heatmap { display: grid; grid-template-columns: 36px repeat(24, 1fr); gap: 3px; font-size: 10px; color: var(--muted); align-items: center; }
+  .hm-cell { aspect-ratio: 1; border-radius: 3px; background: var(--surface-2); }
+
+  /* Table */
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th { text-align: left; color: var(--muted); font-weight: 600; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  td { padding: 8px 10px; border-bottom: 1px solid rgba(38, 46, 66, 0.5); max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  tr:hover td { background: var(--surface-2); }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 99px; font-size: 11px; background: var(--surface-2); border: 1px solid var(--border); }
+
+  .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; align-items: end; }
+  .field { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted); }
+  .empty { color: var(--muted); font-size: 12px; padding: 12px 0; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1>Hustle Tracker</h1>
+    <div class="live-pill" id="live-pill">
+      <span class="dot" id="live-dot"></span>
+      <span id="live-text">Connecting...</span>
+    </div>
+  </div>
+  <div class="controls">
+    <div class="seg" id="range-seg">
+      <button data-days="1" class="active">Today</button>
+      <button data-days="7">7D</button>
+      <button data-days="30">30D</button>
+      <button data-days="90">90D</button>
+    </div>
+    <select id="device-select" title="Filter by device">
+      <option value="all">All Devices</option>
+    </select>
+    <button class="btn" id="export-btn">Export CSV</button>
+  </div>
+</header>
+
+<nav class="tabs" id="nav-tabs">
+  <button data-tab="overview" class="active">Overview</button>
+  <button data-tab="projects">Projects &amp; Domains</button>
+  <button data-tab="sessions">Activity Log</button>
+  <button data-tab="rules">Rules &amp; Goals</button>
+</nav>
+
+<main>
+  <!-- OVERVIEW -->
+  <section id="tab-overview" class="tab-panel active">
+    <div class="kpi-grid">
+      <div class="card">
+        <div class="kpi-label">Active Time</div>
+        <div class="kpi-value" id="kpi-active">—</div>
+        <div class="kpi-sub" id="kpi-goal-sub">Goal: —</div>
+        <div class="progress"><div id="kpi-goal-bar" style="width:0%"></div></div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Focus Score</div>
+        <div class="kpi-value" id="kpi-focus">—</div>
+        <div class="kpi-sub" id="kpi-afk-sub">AFK: —</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Deep Work (≥25m)</div>
+        <div class="kpi-value" id="kpi-deep">—</div>
+        <div class="kpi-sub" id="kpi-streak-sub">Streak: —</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Context Switches</div>
+        <div class="kpi-value" id="kpi-switches">—</div>
+        <div class="kpi-sub" id="kpi-avg-sub">Avg session: —</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Input Cadence</div>
+        <div class="kpi-value" id="kpi-keys">—</div>
+        <div class="kpi-sub" id="kpi-input-sub">—</div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:18px;">
+      <div class="section-title">
+        <span>Activity Timeline</span>
+        <span class="hint">Hover any slice for exact window &amp; context</span>
+      </div>
+      <div class="timeline-bar" id="timeline-bar"></div>
+      <div class="tooltip" id="timeline-tooltip">Hover over a segment to inspect.</div>
+    </div>
+
+    <div class="card" style="margin-bottom:18px;">
+      <div class="section-title">
+        <span>Hourly Breakdown</span>
+        <span class="hint">Stacked by category (00:00 – 23:00)</span>
+      </div>
+      <div class="hourly-chart" id="hourly-chart"></div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="section-title"><span>Top Applications</span><span class="hint">Active time &amp; keystrokes</span></div>
+        <div class="bar-list" id="apps-list"></div>
+      </div>
+      <div class="card">
+        <div class="section-title"><span>Categories</span><span class="hint">Share of active time</span></div>
+        <div class="bar-list" id="cats-list"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- PROJECTS & DOMAINS -->
+  <section id="tab-projects" class="tab-panel">
+    <div class="grid-2">
+      <div class="card">
+        <div class="section-title"><span>Unified Projects &amp; Git Repos</span><span class="hint">Across terminal, IDE &amp; git</span></div>
+        <div class="bar-list" id="projects-list"></div>
+      </div>
+      <div class="card">
+        <div class="section-title"><span>Top Browser Domains</span><span class="hint">Title + browser extension</span></div>
+        <div class="bar-list" id="domains-list"></div>
+      </div>
+    </div>
+    <div class="grid-2">
+      <div class="card">
+        <div class="section-title"><span>Workspaces</span><span class="hint">Hyprland workspace distribution</span></div>
+        <div class="bar-list" id="workspaces-list"></div>
+      </div>
+      <div class="card">
+        <div class="section-title"><span>Weekly Activity Heatmap</span><span class="hint">Day of week × Hour of day</span></div>
+        <div class="heatmap" id="heatmap-grid"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ACTIVITY LOG -->
+  <section id="tab-sessions" class="tab-panel">
+    <div class="card">
+      <div class="section-title">
+        <span>Session History</span>
+        <input id="session-search" type="search" placeholder="Search app, window title, repo, domain..." style="width:300px;" />
+      </div>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Time</th><th>Duration</th><th>App</th><th>Window / Context</th><th>Category</th><th>Project / Branch</th><th>Keys / Clicks</th>
+            </tr>
+          </thead>
+          <tbody id="sessions-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- RULES & GOALS -->
+  <section id="tab-rules" class="tab-panel">
+    <div class="card" style="margin-bottom:18px;">
+      <div class="section-title"><span>Daily Focus Goal</span></div>
+      <div style="display:flex; gap:10px; align-items:center;">
+        <input id="goal-input" type="number" min="10" max="1440" value="120" style="width:120px;" />
+        <span style="font-size:12px; color:var(--muted);">minutes / day</span>
+        <button class="btn primary" id="save-goal-btn">Save Goal</button>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:18px;">
+      <div class="section-title">
+        <span>Create Categorization / Privacy Rule</span>
+        <button class="btn" id="reapply-rules-btn">Re-apply Rules to History</button>
+      </div>
+      <div class="form-grid">
+        <div class="field"><label>Rule Name</label><input id="r-name" placeholder="e.g. YouTube is Distracting" /></div>
+        <div class="field"><label>Match Field</label>
+          <select id="r-field">
+            <option value="app_name">App Name</option>
+            <option value="window_name">Window Title</option>
+            <option value="browser_domain">Browser Domain</option>
+            <option value="git_repo">Git Repo</option>
+            <option value="terminal_directory">Directory</option>
+          </select>
+        </div>
+        <div class="field"><label>Pattern</label><input id="r-pattern" placeholder="youtube.com" /></div>
+        <div class="field"><label>Category</label><input id="r-category" placeholder="💻 Development" /></div>
+        <div class="field"><label>Project Override</label><input id="r-project" placeholder="(optional)" /></div>
+        <div class="field"><label>Focus Score (-2..+2)</label><input id="r-score" type="number" min="-2" max="2" value="0" /></div>
+        <div class="field"><label>Options</label>
+          <label style="display:flex;gap:6px;align-items:center;color:var(--text);"><input id="r-regex" type="checkbox" /> Regex</label>
+          <label style="display:flex;gap:6px;align-items:center;color:var(--text);"><input id="r-exclude" type="checkbox" /> Privacy Redact</label>
+        </div>
+        <div><button class="btn primary" id="add-rule-btn" style="width:100%;">Add Rule</button></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-title"><span>Active Rules</span></div>
+      <table>
+        <thead><tr><th>Name</th><th>Match</th><th>Category</th><th>Project</th><th>Score</th><th>Privacy</th><th></th></tr></thead>
+        <tbody id="rules-tbody"></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<script>
+const CAT_COLORS = {
+  "💻 Development": "#fbbf24",
+  "🌐 Browsing": "#60a5fa",
+  "💬 Communication": "#34d399",
+  "🎵 Media": "#f472b6",
+  "📁 Files": "#22d3ee",
+  "📧 Email": "#fb923c",
+  "📄 Office": "#a78bfa",
+  "🔒 Private": "#64748b",
+  "📦 Other": "#94a3b8"
+};
+function catColor(c) { return CAT_COLORS[c] || "#7c6af7"; }
+function fmtDur(s) {
+  s = Math.max(0, Math.floor(s || 0));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${sec}s`;
+  return `${sec}s`;
+}
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, m => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[m]));
+}
+
+let state = { days: 1, device_id: "all", tab: "overview", search: "" };
+
+async function loadOverview() {
+  const res = await fetch(`/api/overview?days=${state.days}&device_id=${encodeURIComponent(state.device_id)}`);
+  const d = await res.json();
+  renderOverview(d);
+}
+
+function renderOverview(d) {
+  const s = d.summary;
+  // Live pill
+  const dot = document.getElementById("live-dot");
+  const liveTxt = document.getElementById("live-text");
+  if (d.live_session) {
+    dot.className = "dot" + (d.live_session.is_afk ? " afk" : "");
+    const extra = [d.live_session.project, d.live_session.git_branch, d.live_session.workspace ? `ws:${d.live_session.workspace}` : null].filter(Boolean).join(" · ");
+    liveTxt.textContent = `${d.live_session.app_name}${extra ? " (" + extra + ")" : ""} — ${fmtDur(d.live_session.duration)}`;
+  } else {
+    liveTxt.textContent = "Daemon ready — waiting for activity";
+  }
+
+  // Devices dropdown
+  const sel = document.getElementById("device-select");
+  const prev = sel.value;
+  sel.innerHTML = `<option value="all">All Devices (${d.devices.length})</option>` +
+    d.devices.map(dev => `<option value="${esc(dev.id)}">${esc(dev.name)} (${esc(dev.os)})</option>`).join("");
+  if ([...sel.options].some(o => o.value === prev)) sel.value = prev;
+
+  // KPIs
+  document.getElementById("kpi-active").textContent = fmtDur(s.total_active_secs);
+  const pct = Math.min(100, Math.round((s.today_minutes / Math.max(1, s.goal_minutes)) * 100));
+  document.getElementById("kpi-goal-sub").textContent = `Today: ${s.today_minutes}m / ${s.goal_minutes}m (${pct}%)`;
+  document.getElementById("kpi-goal-bar").style.width = pct + "%";
+  document.getElementById("goal-input").value = s.goal_minutes;
+
+  document.getElementById("kpi-focus").textContent = `${s.focus_score}%`;
+  document.getElementById("kpi-afk-sub").textContent = `AFK / Idle: ${fmtDur(s.total_afk_secs)}`;
+
+  document.getElementById("kpi-deep").textContent = fmtDur(s.deep_work_secs);
+  document.getElementById("kpi-streak-sub").textContent = `Goal streak: ${s.streak_days} day${s.streak_days === 1 ? "" : "s"}`;
+
+  document.getElementById("kpi-switches").textContent = s.context_switches.toLocaleString();
+  document.getElementById("kpi-avg-sub").textContent = `Avg session: ${fmtDur(s.avg_session_secs)}`;
+
+  document.getElementById("kpi-keys").textContent = `${s.keystrokes.toLocaleString()} keys`;
+  document.getElementById("kpi-input-sub").textContent = `${s.wpm.toFixed(0)} WPM · ${s.mouse_clicks} clicks · ${s.scroll_ticks} scroll · BS ${s.backspace_ratio.toFixed(1)}%`;
+
+  // Timeline
+  const tb = document.getElementById("timeline-bar");
+  const tt = document.getElementById("timeline-tooltip");
+  const totalTl = d.timeline.reduce((acc, x) => acc + Math.max(1, x.duration), 0) || 1;
+  tb.innerHTML = d.timeline.map((x, idx) => {
+    const w = (Math.max(1, x.duration) / totalTl) * 100;
+    const color = x.is_afk ? "#334155" : catColor(x.category);
+    return `<div class="timeline-slice" data-idx="${idx}" style="width:${w}%;background:${color};"></div>`;
+  }).join("");
+  tb.onmousemove = (e) => {
+    const el = e.target.closest(".timeline-slice");
+    if (!el) return;
+    const x = d.timeline[+el.dataset.idx];
+    const t = new Date(x.start_iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    tt.textContent = `${t} · ${x.app_name}${x.window_name ? " — " + x.window_name : ""} (${fmtDur(x.duration)}) [${x.category}]`;
+  };
+
+  // Hourly chart
+  const hc = document.getElementById("hourly-chart");
+  const maxH = Math.max(60, ...d.hourly.map(h => h.total_secs));
+  hc.innerHTML = d.hourly.map(h => {
+    const totalPct = (h.total_secs / maxH) * 100;
+    const segs = Object.entries(h.by_category).map(([cat, secs]) => {
+      const sp = (secs / Math.max(1, h.total_secs)) * 100;
+      return `<div style="height:${sp}%;background:${catColor(cat)};" title="${h.hour}:00 ${cat}: ${fmtDur(secs)}"></div>`;
+    }).join("");
+    return `<div class="hour-col">
+      <div class="hour-stack" style="height:${Math.max(2, totalPct)}%;">${segs}</div>
+      <div class="hour-label">${h.hour % 3 === 0 ? String(h.hour).padStart(2, "0") : ""}</div>
+    </div>`;
+  }).join("");
+
+  // Top Apps
+  renderBarList("apps-list", d.apps.slice(0, 12).map(a => ({
+    name: a.name,
+    right: `${fmtDur(a.duration)} · ${a.keystrokes}k`,
+    val: a.duration,
+    color: catColor(a.category)
+  })));
+
+  // Categories
+  const totalCat = d.categories.reduce((a, c) => a + c.duration, 0) || 1;
+  renderBarList("cats-list", d.categories.map(c => ({
+    name: c.name,
+    right: `${fmtDur(c.duration)} (${Math.round((c.duration / totalCat) * 100)}%)`,
+    val: c.duration,
+    color: catColor(c.name)
+  })));
+
+  // Projects
+  renderBarList("projects-list", d.projects.slice(0, 12).map(p => ({
+    name: p.name + (p.git_branch ? ` [${p.git_branch}]` : ""),
+    right: `${fmtDur(p.duration)} (${p.apps.slice(0, 3).join(", ")})`,
+    val: p.duration,
+    color: "#7c6af7"
+  })));
+
+  // Domains
+  renderBarList("domains-list", d.domains.slice(0, 12).map(x => ({
+    name: x.name, right: fmtDur(x.duration), val: x.duration, color: "#60a5fa"
+  })));
+
+  // Workspaces
+  renderBarList("workspaces-list", d.workspaces.slice(0, 10).map(x => ({
+    name: `Workspace ${x.name}`, right: fmtDur(x.duration), val: x.duration, color: "#22d3ee"
+  })));
+
+  // Heatmap
+  const hm = document.getElementById("heatmap-grid");
+  const days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+  const maxCell = Math.max(60, ...d.heatmap.flat());
+  let html = `<div></div>` + Array.from({length:24}, (_,h) => `<div style="text-align:center;">${h%4===0?h:""}</div>`).join("");
+  for (let r = 0; r < 7; r++) {
+    html += `<div>${days[r]}</div>`;
+    for (let c = 0; c < 24; c++) {
+      const v = d.heatmap[r][c];
+      const alpha = v > 0 ? Math.max(0.15, Math.min(1, v / maxCell)) : 0;
+      const bg = alpha > 0 ? `rgba(124, 106, 247, ${alpha.toFixed(2)})` : "var(--surface-2)";
+      html += `<div class="hm-cell" style="background:${bg};" title="${days[r]} ${c}:00 — ${fmtDur(v)}"></div>`;
+    }
+  }
+  hm.innerHTML = html;
+}
+
+function renderBarList(elId, items) {
+  const el = document.getElementById(elId);
+  if (!items.length) { el.innerHTML = `<div class="empty">No data recorded yet for this range.</div>`; return; }
+  const max = Math.max(1, ...items.map(i => i.val));
+  el.innerHTML = items.map(i => `
+    <div class="bar-row">
+      <div class="bar-meta"><span class="bar-name">${esc(i.name)}</span><span class="bar-val">${esc(i.right)}</span></div>
+      <div class="bar-track"><div class="bar-fill" style="width:${(i.val / max) * 100}%;background:${i.color};"></div></div>
+    </div>
+  `).join("");
+}
+
+async function loadSessions() {
+  const res = await fetch(`/api/sessions?days=${state.days}&device_id=${encodeURIComponent(state.device_id)}&q=${encodeURIComponent(state.search)}&limit=200`);
+  const list = await res.json();
+  const tb = document.getElementById("sessions-tbody");
+  tb.innerHTML = list.map(s => {
+    const t = new Date(s.start_time).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+    const proj = [s.git_repo || s.terminal_project_name || s.ide_project_name, s.git_branch].filter(Boolean).join(" @ ");
+    return `<tr>
+      <td>${esc(t)}</td>
+      <td>${fmtDur(s.duration)}</td>
+      <td><strong>${esc(s.app_name)}</strong></td>
+      <td title="${esc(s.window_name || "")}">${esc(s.window_name || s.browser_domain || "—")}</td>
+      <td><span class="badge">${esc(s.category || "📦 Other")}</span></td>
+      <td>${esc(proj || "—")}</td>
+      <td>${s.keystroke_count || 0} / ${s.mouse_click_count || 0}</td>
+    </tr>`;
+  }).join("") || `<tr><td colspan="7" class="empty">No matching sessions.</td></tr>`;
+}
+
+async function loadRules() {
+  const res = await fetch("/api/rules");
+  const rules = await res.json();
+  const tb = document.getElementById("rules-tbody");
+  tb.innerHTML = rules.map(r => `<tr>
+    <td><strong>${esc(r.name)}</strong></td>
+    <td><code>${esc(r.match_field)}</code> ${r.is_regex ? "~=" : "contains"} <code>${esc(r.match_pattern)}</code></td>
+    <td>${esc(r.category || "—")}</td>
+    <td>${esc(r.project_override || "—")}</td>
+    <td>${r.productivity_score ?? "—"}</td>
+    <td>${r.is_excluded ? "🔒 Redact" : "Normal"}</td>
+    <td><button class="btn danger" onclick="deleteRule(${r.id})">Delete</button></td>
+  </tr>`).join("") || `<tr><td colspan="7" class="empty">No custom rules yet. Add one above!</td></tr>`;
+}
+
+async function deleteRule(id) {
+  await fetch(`/api/rules/${id}`, { method: "DELETE" });
+  loadRules();
+}
+
+// Event wiring
+document.getElementById("range-seg").addEventListener("click", (e) => {
+  const btn = e.target.closest("button");
+  if (!btn) return;
+  document.querySelectorAll("#range-seg button").forEach(b => b.classList.remove("active"));
+  btn.classList.add("active");
+  state.days = +btn.dataset.days;
+  refreshActive();
+});
+
+document.getElementById("device-select").addEventListener("change", (e) => {
+  state.device_id = e.target.value;
+  refreshActive();
+});
+
+document.getElementById("nav-tabs").addEventListener("click", (e) => {
+  const btn = e.target.closest("button");
+  if (!btn) return;
+  document.querySelectorAll("#nav-tabs button").forEach(b => b.classList.remove("active"));
+  document.querySelectorAll(".tab-panel").forEach(p => p.classList.remove("active"));
+  btn.classList.add("active");
+  state.tab = btn.dataset.tab;
+  document.getElementById("tab-" + state.tab).classList.add("active");
+  refreshActive();
+});
+
+document.getElementById("session-search").addEventListener("input", (e) => {
+  state.search = e.target.value;
+  loadSessions();
+});
+
+document.getElementById("export-btn").addEventListener("click", () => {
+  window.location.href = `/api/export.csv?days=${state.days}`;
+});
+
+document.getElementById("save-goal-btn").addEventListener("click", async () => {
+  const target_minutes = +document.getElementById("goal-input").value;
+  await fetch("/api/goal", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ target_minutes }) });
+  loadOverview();
+});
+
+document.getElementById("add-rule-btn").addEventListener("click", async () => {
+  const payload = {
+    id: null,
+    name: document.getElementById("r-name").value.trim() || "Custom Rule",
+    priority: 100,
+    match_field: document.getElementById("r-field").value,
+    match_pattern: document.getElementById("r-pattern").value.trim(),
+    is_regex: document.getElementById("r-regex").checked,
+    category: document.getElementById("r-category").value.trim() || null,
+    project_override: document.getElementById("r-project").value.trim() || null,
+    productivity_score: +document.getElementById("r-score").value,
+    is_excluded: document.getElementById("r-exclude").checked
+  };
+  if (!payload.match_pattern) return;
+  await fetch("/api/rules", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify(payload) });
+  document.getElementById("r-name").value = "";
+  document.getElementById("r-pattern").value = "";
+  loadRules();
+});
+
+document.getElementById("reapply-rules-btn").addEventListener("click", async () => {
+  const res = await fetch("/api/rules/reapply", { method: "POST" });
+  const data = await res.json();
+  alert(`Re-applied rules: updated ${data.updated} sessions.`);
+  loadOverview();
+});
+
+function refreshActive() {
+  loadOverview();
+  if (state.tab === "sessions") loadSessions();
+  if (state.tab === "rules") loadRules();
+}
+
+refreshActive();
+setInterval(() => { if (!document.hidden && state.tab === "overview") loadOverview(); }, 10000);
+</script>
+</body>
+</html>

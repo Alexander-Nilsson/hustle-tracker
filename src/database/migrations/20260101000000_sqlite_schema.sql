@@ -70,7 +70,15 @@ CREATE TABLE IF NOT EXISTS sessions (
     scroll_ticks INTEGER DEFAULT 0,
 
     -- Sync watermark (UTC epoch seconds, NULL = unsynced)
-    synced_at INTEGER
+    synced_at INTEGER,
+
+    -- Rich environment & productivity context
+    workspace TEXT,
+    monitor TEXT,
+    git_repo TEXT,
+    git_branch TEXT,
+    browser_domain TEXT,
+    productivity_score INTEGER DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_sessions_start_time_ts ON sessions(start_time_ts DESC);
@@ -79,6 +87,22 @@ CREATE INDEX IF NOT EXISTS idx_sessions_app_name ON sessions(app_name);
 CREATE INDEX IF NOT EXISTS idx_sessions_category ON sessions(category);
 CREATE INDEX IF NOT EXISTS idx_sessions_afk_idle ON sessions(is_afk, is_idle, start_time_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_synced_at ON sessions(synced_at) WHERE synced_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    priority INTEGER NOT NULL DEFAULT 100,
+    match_field TEXT NOT NULL,
+    match_pattern TEXT NOT NULL,
+    is_regex INTEGER NOT NULL DEFAULT 0,
+    category TEXT,
+    project_override TEXT,
+    productivity_score INTEGER,
+    is_excluded INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_rules_priority ON rules(priority DESC, id ASC);
 
 CREATE TABLE IF NOT EXISTS app_renames (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

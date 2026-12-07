@@ -62,6 +62,10 @@ async fn main() -> Result<()> {
         )
         .await?;
 
+    // Start zero-idle-overhead local web dashboard & browser ingest API
+    let web_port = hustle_tracker::web::server::default_port();
+    hustle_tracker::web::server::spawn_web_server(database.clone(), web_port);
+
     let mut daemon = Daemon::new(database, &settings);
     daemon.run().await?;
 

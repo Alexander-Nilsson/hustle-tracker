@@ -2,7 +2,9 @@ use chrono::Local;
 use hustle_tracker::daemon::lock::{self, DaemonLock};
 use hustle_tracker::database::connection::Database;
 use hustle_tracker::models::session::Session;
+use hustle_tracker::rules::Rule;
 use hustle_tracker::tracker::input::InputMetrics;
+use hustle_tracker::web::analytics;
 
 fn make_session(app: &str, duration: i64) -> Session {
     Session {
@@ -49,6 +51,12 @@ fn make_session(app: &str, duration: i64) -> Session {
         mouse_click_count: Some(15),
         scroll_ticks: Some(40),
         synced_at: None,
+        workspace: Some("1".to_string()),
+        monitor: Some("monitor-0".to_string()),
+        git_repo: Some("hustle-tracker".to_string()),
+        git_branch: Some("main".to_string()),
+        browser_domain: None,
+        productivity_score: Some(2),
     }
 }
 
@@ -90,6 +98,35 @@ async fn sqlite_crud_and_aggregations() {
     assert_eq!(db.get_daily_goal_minutes().await.unwrap(), 120);
     db.set_daily_goal_minutes(180).await.unwrap();
     assert_eq!(db.get_daily_goal_minutes().await.unwrap(), 180);
+
+    // Rules + retroactive re-apply
+    let rule_id = db
+        .create_rule(&Rule {
+            id: None,
+            name: "Override Terminal Project".to_string(),
+            priority: 100,
+            match_field: "app_name".to_string(),
+            match_pattern: "ghostty".to_string(),
+            is_regex: false,
+            category: Some("💻 Development".to_string()),
+            project_override: Some("core-rewrite".to_string()),
+            productivity_score: Some(2),
+            is_excluded: false,
+        })
+        .await
+        .unwrap();
+    assert!(rule_id > 0);
+    let updated = db.apply_rules_to_all_sessions().await.unwrap();
+    assert_eq!(updated, 1);
+
+    // Analytics overview
+    let sessions = db.get_daily_sessions().await.unwrap();
+    let devices = db.list_devices().await.unwrap();
+    let overview = analytics::build_overview(1, &sessions, sessions.first(), devices, 180, 7, 0);
+    assert_eq!(overview.summary.total_active_secs, 420);
+    assert_eq!(overview.summary.focus_score, 100);
+    assert_eq!(overview.projects.len(), 1);
+    assert_eq!(overview.projects[0].name, "hustle-tracker");
 }
 
 #[test]

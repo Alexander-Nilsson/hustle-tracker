@@ -1,3 +1,4 @@
+pub mod context;
 pub mod hyprland;
 pub mod input;
 pub mod monitor;
