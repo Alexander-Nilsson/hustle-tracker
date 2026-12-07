@@ -1,0 +1,39 @@
+name: Build Windows Executables
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: cargo build --release --bins
+
+      - name: Package Windows bundle
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/windows | Out-Null
+          Copy-Item target/release/hustle_daemon.exe dist/windows/
+          Copy-Item target/release/hustle_tracker.exe dist/windows/
+          Copy-Item scripts/windows/install-windows.ps1 dist/windows/
+          Compress-Archive -Path dist/windows/* -DestinationPath dist/hustle-tracker-windows-x86_64.zip -Force
+
+      - name: Upload Windows build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hustle-tracker-windows-x86_64
+          path: dist/hustle-tracker-windows-x86_64.zip
+          retention-days: 30

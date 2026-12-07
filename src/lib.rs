@@ -9,6 +9,7 @@ pub mod database;
 pub mod models;
 pub mod parser;
 pub mod rules;
+pub mod sync;
 pub mod tracker;
 pub mod ui;
 pub mod web;

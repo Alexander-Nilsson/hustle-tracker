@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 //! Hustle Tracker daemon — ultra-lightweight background activity collector.
 //!
 //! Runs continuously in the background, capturing window focus changes via
@@ -62,9 +64,12 @@ async fn main() -> Result<()> {
         )
         .await?;
 
-    // Start zero-idle-overhead local web dashboard & browser ingest API
+    // Start zero-idle-overhead local web dashboard & multi-device sync hub
     let web_port = hustle_tracker::web::server::default_port();
     hustle_tracker::web::server::spawn_web_server(database.clone(), web_port);
+
+    // Start offline-first sync client if HUSTLE_SYNC_URL is configured
+    hustle_tracker::sync::spawn_sync_worker(database.clone(), &settings);
 
     let mut daemon = Daemon::new(database, &settings);
     daemon.run().await?;

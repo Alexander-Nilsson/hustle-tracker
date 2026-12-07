@@ -801,6 +801,142 @@ impl Database {
         Ok(())
     }
 
+    /// Fetch sessions that have not yet been synced to a remote hub.
+    pub async fn get_unsynced_sessions(&self, limit: i64) -> Result<Vec<Session>> {
+        let query = format!(
+            "SELECT {} FROM sessions WHERE synced_at IS NULL AND event_id IS NOT NULL \
+             ORDER BY start_time_ts ASC, id ASC LIMIT ?1",
+            SESSION_COLUMNS
+        );
+        let rows = sqlx::query_as::<_, Session>(&query)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows)
+    }
+
+    /// Mark a batch of sessions as synced by their `event_id`.
+    pub async fn mark_sessions_synced(&self, event_ids: &[String], synced_at: i64) -> Result<()> {
+        for eid in event_ids {
+            sqlx::query("UPDATE sessions SET synced_at = ?1 WHERE event_id = ?2")
+                .bind(synced_at)
+                .bind(eid)
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Idempotently upsert a session received from a remote device (Windows, Android, etc.).
+    pub async fn upsert_synced_session(&self, session: &Session) -> Result<()> {
+        let event_id = session
+            .event_id
+            .clone()
+            .unwrap_or_else(|| Uuid::now_v7().to_string());
+        let start_time_ts = session.start_time.timestamp();
+        let now_ts = chrono::Utc::now().timestamp();
+
+        sqlx::query(
+            r#"
+            INSERT INTO sessions (
+                event_id, device_id, app_name, window_name, start_time, start_time_ts, duration, category,
+                browser_url, browser_page_title, browser_notification_count,
+                browser_page_title_renamed, browser_page_title_category,
+                terminal_username, terminal_hostname, terminal_directory, terminal_project_name,
+                terminal_directory_renamed, terminal_directory_category,
+                editor_filename, editor_filepath, editor_project_path, editor_language,
+                editor_filename_renamed, editor_filename_category,
+                tmux_window_name, tmux_pane_count, terminal_multiplexer,
+                tmux_window_name_renamed, tmux_window_name_category,
+                ide_project_name, ide_file_open, ide_workspace,
+                parsed_data, parsing_success, is_afk, is_idle, idle_accumulation_secs,
+                keystroke_count, backspace_count, mouse_click_count, scroll_ticks, synced_at,
+                workspace, monitor, git_repo, git_branch, browser_domain, productivity_score
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                ?9, ?10, ?11, ?12, ?13,
+                ?14, ?15, ?16, ?17, ?18, ?19,
+                ?20, ?21, ?22, ?23, ?24, ?25,
+                ?26, ?27, ?28, ?29, ?30,
+                ?31, ?32, ?33,
+                ?34, ?35, ?36, ?37, ?38,
+                ?39, ?40, ?41, ?42, ?43,
+                ?44, ?45, ?46, ?47, ?48, ?49
+            )
+            ON CONFLICT(event_id) DO UPDATE SET
+                duration = MAX(sessions.duration, excluded.duration),
+                window_name = COALESCE(excluded.window_name, sessions.window_name),
+                category = COALESCE(excluded.category, sessions.category),
+                browser_url = COALESCE(excluded.browser_url, sessions.browser_url),
+                browser_domain = COALESCE(excluded.browser_domain, sessions.browser_domain),
+                git_repo = COALESCE(excluded.git_repo, sessions.git_repo),
+                git_branch = COALESCE(excluded.git_branch, sessions.git_branch),
+                is_afk = excluded.is_afk,
+                is_idle = excluded.is_idle,
+                idle_accumulation_secs = MAX(COALESCE(sessions.idle_accumulation_secs, 0), COALESCE(excluded.idle_accumulation_secs, 0)),
+                keystroke_count = MAX(COALESCE(sessions.keystroke_count, 0), COALESCE(excluded.keystroke_count, 0)),
+                backspace_count = MAX(COALESCE(sessions.backspace_count, 0), COALESCE(excluded.backspace_count, 0)),
+                mouse_click_count = MAX(COALESCE(sessions.mouse_click_count, 0), COALESCE(excluded.mouse_click_count, 0)),
+                scroll_ticks = MAX(COALESCE(sessions.scroll_ticks, 0), COALESCE(excluded.scroll_ticks, 0)),
+                productivity_score = excluded.productivity_score,
+                synced_at = excluded.synced_at
+            "#,
+        )
+        .bind(&event_id)
+        .bind(&session.device_id)
+        .bind(&session.app_name)
+        .bind(&session.window_name)
+        .bind(session.start_time)
+        .bind(start_time_ts)
+        .bind(session.duration)
+        .bind(&session.category)
+        .bind(&session.browser_url)
+        .bind(&session.browser_page_title)
+        .bind(session.browser_notification_count)
+        .bind(&session.browser_page_title_renamed)
+        .bind(&session.browser_page_title_category)
+        .bind(&session.terminal_username)
+        .bind(&session.terminal_hostname)
+        .bind(&session.terminal_directory)
+        .bind(&session.terminal_project_name)
+        .bind(&session.terminal_directory_renamed)
+        .bind(&session.terminal_directory_category)
+        .bind(&session.editor_filename)
+        .bind(&session.editor_filepath)
+        .bind(&session.editor_project_path)
+        .bind(&session.editor_language)
+        .bind(&session.editor_filename_renamed)
+        .bind(&session.editor_filename_category)
+        .bind(&session.tmux_window_name)
+        .bind(session.tmux_pane_count)
+        .bind(&session.terminal_multiplexer)
+        .bind(&session.tmux_window_name_renamed)
+        .bind(&session.tmux_window_name_category)
+        .bind(&session.ide_project_name)
+        .bind(&session.ide_file_open)
+        .bind(&session.ide_workspace)
+        .bind(&session.parsed_data)
+        .bind(session.parsing_success)
+        .bind(session.is_afk)
+        .bind(session.is_idle)
+        .bind(session.idle_accumulation_secs)
+        .bind(session.keystroke_count)
+        .bind(session.backspace_count)
+        .bind(session.mouse_click_count)
+        .bind(session.scroll_ticks)
+        .bind(now_ts)
+        .bind(&session.workspace)
+        .bind(&session.monitor)
+        .bind(&session.git_repo)
+        .bind(&session.git_branch)
+        .bind(&session.browser_domain)
+        .bind(session.productivity_score)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
     fn local_day_start_ts(days_ago: i64) -> i64 {
         let now = Local::now();
         let target_date = now.date_naive() - chrono::Duration::days(days_ago);

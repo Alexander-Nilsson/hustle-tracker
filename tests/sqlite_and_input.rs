@@ -163,3 +163,38 @@ fn daemon_lock_enforces_single_instance() {
     drop(guard);
     assert_eq!(lock::read_running_pid(&tmp), None);
 }
+
+#[tokio::test]
+async fn multi_device_sync_upsert_is_idempotent() {
+    let win_db = Database::new("sqlite::memory:").await.unwrap();
+    let hub_db = Database::new("sqlite::memory:").await.unwrap();
+
+    let mut s = make_session("Code.exe", 180);
+    s.device_id = Some("win-device-1".to_string());
+    win_db.insert_session(&s).await.unwrap();
+
+    let unsynced = win_db.get_unsynced_sessions(100).await.unwrap();
+    assert_eq!(unsynced.len(), 1);
+    let eid = unsynced[0].event_id.clone().unwrap();
+
+    // Hub receives push twice (second time with longer duration)
+    hub_db
+        .register_device("win-device-1", "Gaming-PC", "windows")
+        .await
+        .unwrap();
+    hub_db.upsert_synced_session(&unsynced[0]).await.unwrap();
+
+    let mut updated = unsynced[0].clone();
+    updated.duration = 360;
+    hub_db.upsert_synced_session(&updated).await.unwrap();
+
+    // Must be 1 deduplicated row with updated duration 360
+    let hub_sessions = hub_db.get_daily_sessions().await.unwrap();
+    assert_eq!(hub_sessions.len(), 1);
+    assert_eq!(hub_sessions[0].duration, 360);
+    assert_eq!(hub_sessions[0].device_id.as_deref(), Some("win-device-1"));
+
+    // Mark synced on Windows side
+    win_db.mark_sessions_synced(&[eid], 1_700_000_000).await.unwrap();
+    assert!(win_db.get_unsynced_sessions(100).await.unwrap().is_empty());
+}

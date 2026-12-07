@@ -12,6 +12,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::database::connection::Database;
 use crate::rules::Rule;
+use crate::sync::SyncPushPayload;
 use crate::tracker::context;
 use crate::web::analytics;
 
@@ -24,15 +25,24 @@ pub fn default_port() -> u16 {
         .unwrap_or(4242)
 }
 
-/// Spawn the local web dashboard & JSON API server in the background.
+pub fn default_bind_host() -> String {
+    std::env::var("HUSTLE_WEB_BIND")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "127.0.0.1".to_string())
+}
+
+/// Spawn the local web dashboard, browser ingest, and multi-device sync hub server.
 pub fn spawn_web_server(database: Database, port: u16) {
     if port == 0 {
         log::info!("Local web dashboard disabled (HUSTLE_WEB_PORT=0)");
         return;
     }
 
+    let bind_host = default_bind_host();
     tokio::spawn(async move {
-        let addr = format!("127.0.0.1:{}", port);
+        let addr = format!("{}:{}", bind_host, port);
         match TcpListener::bind(&addr).await {
             Ok(listener) => {
                 log::info!("Local web dashboard listening on http://{}", addr);
@@ -63,17 +73,57 @@ struct HttpRequest {
     method: String,
     path: String,
     query: HashMap<String, String>,
+    headers: HashMap<String, String>,
     body: String,
 }
 
-async fn handle_connection(mut stream: TcpStream, db: Database) -> Result<()> {
-    let mut buf = vec![0u8; 65536];
-    let n = stream.read(&mut buf).await?;
-    if n == 0 {
-        return Ok(());
+async fn read_full_http_request(stream: &mut TcpStream) -> Result<Option<String>> {
+    let mut data = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 8192];
+    let mut header_end: Option<usize> = None;
+    let mut content_length: usize = 0;
+
+    loop {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&chunk[..n]);
+        if data.len() > 8 * 1024 * 1024 {
+            return Ok(None); // 8MB safety cap
+        }
+
+        if header_end.is_none() {
+            if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = Some(pos + 4);
+                let head_str = String::from_utf8_lossy(&data[..pos]);
+                for line in head_str.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_length = v.trim().parse::<usize>().unwrap_or(0);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(he) = header_end {
+            if data.len() >= he + content_length {
+                break;
+            }
+        }
     }
 
-    let raw = String::from_utf8_lossy(&buf[..n]);
+    if data.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(String::from_utf8_lossy(&data).into_owned()))
+}
+
+async fn handle_connection(mut stream: TcpStream, db: Database) -> Result<()> {
+    let Some(raw) = read_full_http_request(&mut stream).await? else {
+        return Ok(());
+    };
     let Some(req) = parse_request(&raw) else {
         write_response(&mut stream, 400, "text/plain", "Bad Request").await?;
         return Ok(());
@@ -242,6 +292,63 @@ async fn handle_connection(mut stream: TcpStream, db: Database) -> Result<()> {
                 }
             }
         }
+        ("POST", "/api/sync/push") => {
+            let expected_token = std::env::var("HUSTLE_SYNC_TOKEN")
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if expected_token.is_empty() {
+                write_response(
+                    &mut stream,
+                    403,
+                    "application/json",
+                    r#"{"error":"sync disabled: set HUSTLE_SYNC_TOKEN on hub"}"#,
+                )
+                .await?;
+                return Ok(());
+            }
+            let auth = req
+                .headers
+                .get("authorization")
+                .map(|s| s.as_str())
+                .unwrap_or("");
+            let provided = auth.strip_prefix("Bearer ").unwrap_or("").trim();
+            if provided != expected_token {
+                write_response(
+                    &mut stream,
+                    401,
+                    "application/json",
+                    r#"{"error":"unauthorized"}"#,
+                )
+                .await?;
+                return Ok(());
+            }
+
+            match serde_json::from_str::<SyncPushPayload>(&req.body) {
+                Ok(payload) => {
+                    db.register_device(
+                        &payload.device.id,
+                        &payload.device.name,
+                        &payload.device.os,
+                    )
+                    .await?;
+                    let mut accepted = 0usize;
+                    for mut sess in payload.sessions {
+                        if sess.device_id.is_none() {
+                            sess.device_id = Some(payload.device.id.clone());
+                        }
+                        db.upsert_synced_session(&sess).await?;
+                        accepted += 1;
+                    }
+                    let json = serde_json::json!({ "accepted": accepted }).to_string();
+                    write_response(&mut stream, 200, "application/json", &json).await?;
+                }
+                Err(e) => {
+                    let json = serde_json::json!({ "error": e.to_string() }).to_string();
+                    write_response(&mut stream, 400, "application/json", &json).await?;
+                }
+            }
+        }
         ("POST", "/api/ingest/browser") => {
             #[derive(Deserialize)]
             struct BrowserIngest {
@@ -324,10 +431,18 @@ fn parse_request(raw: &str) -> Option<HttpRequest> {
         }
     }
 
+    let mut headers = HashMap::new();
+    for line in head.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
     Some(HttpRequest {
         method,
         path: path.to_string(),
         query,
+        headers,
         body: body.to_string(),
     })
 }
@@ -369,6 +484,8 @@ async fn write_response(
         201 => "Created",
         204 => "No Content",
         400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         _ => "Internal Server Error",
     };
@@ -378,7 +495,7 @@ async fn write_response(
          Content-Length: {}\r\n\
          Access-Control-Allow-Origin: *\r\n\
          Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
-         Access-Control-Allow-Headers: Content-Type\r\n\
+         Access-Control-Allow-Headers: Content-Type, Authorization\r\n\
          Connection: close\r\n\r\n",
         status,
         reason,

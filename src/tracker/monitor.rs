@@ -147,6 +147,7 @@ impl AppMonitor {
         Ok((window.class, window.title))
     }
 
+    #[cfg(target_os = "linux")]
     async fn get_active_window_wayland() -> Result<(String, String)> {
         let connection = zbus::Connection::session().await?;
 
@@ -168,6 +169,11 @@ impl AppMonitor {
             .ok_or(anyhow::anyhow!("No focused window found"))?;
 
         Ok((focused_window.wm_class.clone(), focused_window.title.clone()))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    async fn get_active_window_wayland() -> Result<(String, String)> {
+        Err(anyhow::anyhow!("Wayland not supported on this OS"))
     }
 
     // Get both app and window info in a single call

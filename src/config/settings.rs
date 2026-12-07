@@ -33,6 +33,14 @@ impl Settings {
         let data_dir = Self::default_data_dir();
         fs::create_dir_all(&data_dir)?;
 
+        // Load persistent `.env` from data_dir (e.g. %APPDATA%\hustle-tracker\.env on Windows
+        // or ~/.local/share/hustle-tracker/.env on Linux) so sync & bind settings work cleanly
+        // when launched from startup/autostart.
+        let data_env = data_dir.join(".env");
+        if data_env.exists() {
+            let _ = dotenvy::from_path(&data_env);
+        }
+
         let database_path = if let Ok(p) = env::var("HUSTLE_DB_PATH") {
             let path = PathBuf::from(p);
             if let Some(parent) = path.parent() {
