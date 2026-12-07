@@ -19,12 +19,20 @@ pub fn draw(app: &App, f: &mut Frame) {
     // Status bar with Shift+C indicator
     let status = match &app.state {
         AppState::Dashboard { .. } => {
-            if let Some(session) = &app.current_session {
-                let duration = Local::now().signed_duration_since(session.start_time).num_seconds();
-                let display_name = app.manual_app_name.as_ref().unwrap_or(&session.app_name);
-                format!("Tracking: {} for {}s | [Shift+C] Commands | [s] History", display_name, duration)
-            } else {
-                format!("Not tracking - Current app: {} | [Shift+C] Commands | [s] History", app.current_app)
+            match (app.daemon_pid, &app.latest_session) {
+                (Some(pid), Some(session)) => {
+                    let duration = Local::now().signed_duration_since(session.start_time).num_seconds().max(0);
+                    format!(
+                        "● Daemon (PID {}) | Active: {} ({}s) | [?] Commands | [s] History | [q] Quit",
+                        pid, session.app_name, duration
+                    )
+                }
+                (Some(pid), None) => {
+                    format!("● Daemon (PID {}) | Waiting for activity... | [?] Commands | [q] Quit", pid)
+                }
+                (None, _) => {
+                    "○ Daemon NOT running (start with `hustle_daemon`) | [?] Commands | [s] History | [q] Quit".to_string()
+                }
             }
         }
         AppState::ViewingLogs => "Viewing Logs - Press any key to return".to_string(),

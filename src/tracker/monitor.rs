@@ -78,21 +78,11 @@ impl AppMonitor {
     fn is_wayland() -> bool {
         #[cfg(target_os = "linux")]
         {
-            if env::var("WAYLAND_DISPLAY").is_ok() {
-                return true;
-            }
-            if env::var("XDG_SESSION_TYPE").map(|s| s == "wayland").unwrap_or(false) {
-                return true;
-            }
-            // Fallback: check for Wayland socket when env vars aren't propagated
-            if let Ok(runtime_dir) = env::var("XDG_RUNTIME_DIR") {
-                let wayland_path = std::path::Path::new(&runtime_dir).join("wayland-0");
-                if wayland_path.exists() {
-                    log::info!("Wayland detected via socket (env vars not set)");
-                    return true;
-                }
-            }
-            false
+            Self::is_wayland_env(
+                env::var("WAYLAND_DISPLAY").ok().as_deref(),
+                env::var("XDG_SESSION_TYPE").ok().as_deref(),
+                env::var("XDG_RUNTIME_DIR").ok().as_deref(),
+            )
         }
 
         #[cfg(not(target_os = "linux"))]
@@ -101,8 +91,39 @@ impl AppMonitor {
         }
     }
 
+    /// Pure, env-injectable Wayland detection. Tests call this directly instead of
+    /// mutating process-global env, which keeps them deterministic under parallel
+    /// execution.
+    #[cfg(target_os = "linux")]
+    fn is_wayland_env(
+        wayland_display: Option<&str>,
+        session_type: Option<&str>,
+        runtime_dir: Option<&str>,
+    ) -> bool {
+        if wayland_display.is_some() {
+            return true;
+        }
+        if session_type == Some("wayland") {
+            return true;
+        }
+        // Fallback: check for Wayland socket when env vars aren't propagated
+        if let Some(dir) = runtime_dir {
+            let wayland_path = std::path::Path::new(dir).join("wayland-0");
+            if wayland_path.exists() {
+                log::info!("Wayland detected via socket (env vars not set)");
+                return true;
+            }
+        }
+        false
+    }
+
     fn is_hyprland() -> bool {
-        env::var("HYPRLAND_INSTANCE_SIGNATURE").is_ok()
+        Self::is_hyprland_env(env::var("HYPRLAND_INSTANCE_SIGNATURE").ok().as_deref())
+    }
+
+    /// Pure, env-injectable Hyprland detection.
+    fn is_hyprland_env(hyprland_sig: Option<&str>) -> bool {
+        hyprland_sig.is_some()
     }
 
     async fn get_active_window_hyprland() -> Result<(String, String)> {
@@ -708,7 +729,7 @@ impl AppMonitor {
         Err(anyhow::anyhow!("Failed to get window title via PowerShell"))
     }
 
-    fn fix_app_name(&self, app: String) -> String {
+    pub fn fix_app_name(&self, app: String) -> String {
         let app_lower = app.to_lowercase();
 
         // Linux-specific: Handle Wayland wm_class format (e.g., "org.gnome.Nautilus", "firefox_firefox")
@@ -838,30 +859,12 @@ mod tests {
 
     #[test]
     fn test_is_hyprland_with_env() {
-        let original = env::var("HYPRLAND_INSTANCE_SIGNATURE").ok();
-        // SAFETY: test-only env manipulation, tests run single-threaded with -- --test-threads=1
-        unsafe { env::set_var("HYPRLAND_INSTANCE_SIGNATURE", "test_signature"); }
-        assert!(AppMonitor::is_hyprland());
-        unsafe {
-            if let Some(val) = original {
-                env::set_var("HYPRLAND_INSTANCE_SIGNATURE", val);
-            } else {
-                env::remove_var("HYPRLAND_INSTANCE_SIGNATURE");
-            }
-        }
+        assert!(AppMonitor::is_hyprland_env(Some("test_signature")));
     }
 
     #[test]
     fn test_is_hyprland_without_env() {
-        let original = env::var("HYPRLAND_INSTANCE_SIGNATURE").ok();
-        // SAFETY: test-only env manipulation
-        unsafe { env::remove_var("HYPRLAND_INSTANCE_SIGNATURE"); }
-        assert!(!AppMonitor::is_hyprland());
-        unsafe {
-            if let Some(val) = original {
-                env::set_var("HYPRLAND_INSTANCE_SIGNATURE", val);
-            }
-        }
+        assert!(!AppMonitor::is_hyprland_env(None));
     }
 
     #[test]
@@ -878,72 +881,27 @@ mod tests {
     #[test]
     fn test_is_wayland_via_socket_fallback() {
         // When env vars are missing, is_wayland should detect via socket file
-        let original_wayland = env::var("WAYLAND_DISPLAY").ok();
-        let original_session = env::var("XDG_SESSION_TYPE").ok();
         let runtime_dir = env::var("XDG_RUNTIME_DIR").ok();
-
-        // SAFETY: test-only env manipulation
-        unsafe {
-            env::remove_var("WAYLAND_DISPLAY");
-            env::remove_var("XDG_SESSION_TYPE");
-        }
-
         if let Some(ref dir) = runtime_dir {
             let wayland_socket = std::path::Path::new(dir).join("wayland-0");
-            if wayland_socket.exists() {
-                // On a Wayland system with socket present, should detect Wayland
-                assert!(AppMonitor::is_wayland(), "Should detect Wayland via socket fallback");
-            } else {
-                // No socket, no env vars — should not detect Wayland
-                assert!(!AppMonitor::is_wayland(), "Should not detect Wayland without socket or env vars");
-            }
-        }
-
-        // Restore
-        unsafe {
-            if let Some(val) = original_wayland {
-                env::set_var("WAYLAND_DISPLAY", val);
-            }
-            if let Some(val) = original_session {
-                env::set_var("XDG_SESSION_TYPE", val);
-            }
+            let expected = wayland_socket.exists();
+            assert_eq!(
+                AppMonitor::is_wayland_env(None, None, Some(dir)),
+                expected,
+                "socket fallback detection should match socket presence"
+            );
+        } else {
+            assert!(!AppMonitor::is_wayland_env(None, None, None));
         }
     }
 
     #[test]
     fn test_is_wayland_via_env_var() {
-        let original = env::var("WAYLAND_DISPLAY").ok();
-        // SAFETY: test-only env manipulation
-        unsafe { env::set_var("WAYLAND_DISPLAY", "wayland-0"); }
-        assert!(AppMonitor::is_wayland());
-        unsafe {
-            if let Some(val) = original {
-                env::set_var("WAYLAND_DISPLAY", val);
-            } else {
-                env::remove_var("WAYLAND_DISPLAY");
-            }
-        }
+        assert!(AppMonitor::is_wayland_env(Some("wayland-0"), None, None));
     }
 
     #[test]
     fn test_is_wayland_via_session_type() {
-        let original_wayland = env::var("WAYLAND_DISPLAY").ok();
-        let original_session = env::var("XDG_SESSION_TYPE").ok();
-        // SAFETY: test-only env manipulation
-        unsafe {
-            env::remove_var("WAYLAND_DISPLAY");
-            env::set_var("XDG_SESSION_TYPE", "wayland");
-        }
-        assert!(AppMonitor::is_wayland());
-        unsafe {
-            if let Some(val) = original_wayland {
-                env::set_var("WAYLAND_DISPLAY", val);
-            }
-            if let Some(val) = original_session {
-                env::set_var("XDG_SESSION_TYPE", val);
-            } else {
-                env::remove_var("XDG_SESSION_TYPE");
-            }
-        }
+        assert!(AppMonitor::is_wayland_env(None, Some("wayland"), None));
     }
 }

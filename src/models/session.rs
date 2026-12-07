@@ -5,9 +5,12 @@ use serde::{Deserialize, Serialize};
 ///
 /// Captures the app name, window title, duration, and rich metadata
 /// extracted from browsers, terminals, editors, and multiplexers.
+/// Designed for multi-device sync via `event_id` (UUIDv7) and `device_id`.
 #[derive(Debug, Clone, sqlx::FromRow, Serialize, Deserialize)]
 pub struct Session {
-    pub id: Option<i32>,
+    pub id: Option<i64>,
+    pub event_id: Option<String>,
+    pub device_id: Option<String>,
     pub app_name: String,
     pub window_name: Option<String>,
     pub start_time: DateTime<Local>,
@@ -67,6 +70,7 @@ pub struct Session {
     pub backspace_count: Option<i64>,
     pub mouse_click_count: Option<i64>,
     pub scroll_ticks: Option<i64>,
+
+    // Multi-device sync watermark (UTC epoch seconds, NULL = not yet synced)
+    pub synced_at: Option<i64>,
 }
-
-

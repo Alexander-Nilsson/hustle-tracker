@@ -1,150 +1,94 @@
 use anyhow::Result;
-use sqlx::postgres::PgPool;
-use sqlx::PgPool as Pool;
+use chrono::{Local, NaiveDate};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous};
+use std::str::FromStr;
+use std::time::Duration;
+use uuid::Uuid;
+
 use crate::models::session::Session;
 
-struct EmbeddedMigration {
-    version: i64,
-    description: &'static str,
-    sql: &'static str,
-}
+const SCHEMA_SQL: &str = include_str!("migrations/20260101000000_sqlite_schema.sql");
 
-const MIGRATIONS: &[EmbeddedMigration] = &[
-    EmbeddedMigration {
-        version: 20231019000000,
-        description: "20231019000000_initial_schema.sql",
-        sql: include_str!("migrations/20231019000000_initial_schema.sql"),
-    },
-    EmbeddedMigration {
-        version: 20251020000000,
-        description: "20251020000000_add_parsed_data_columns.sql",
-        sql: include_str!("migrations/20251020000000_add_parsed_data_columns.sql"),
-    },
-    EmbeddedMigration {
-        version: 20251030000000,
-        description: "20251030000000_add_idle_tracking.sql",
-        sql: include_str!("migrations/20251030000000_add_idle_tracking.sql"),
-    },
-    EmbeddedMigration {
-        version: 20251103000000,
-        description: "20251103000000_add_idle_accumulation.sql",
-        sql: include_str!("migrations/20251103000000_add_idle_accumulation.sql"),
-    },
-    EmbeddedMigration {
-        version: 20251128000000,
-        description: "20251128000000_add_app_renames.sql",
-        sql: include_str!("migrations/20251128000000_add_app_renames.sql"),
-    },
-    EmbeddedMigration {
-        version: 20251201000000,
-        description: "20251201000000_add_input_metrics.sql",
-        sql: include_str!("migrations/20251201000000_add_input_metrics.sql"),
-    },
-    EmbeddedMigration {
-        version: 20251202000000,
-        description: "20251202000000_add_pointer_metrics.sql",
-        sql: include_str!("migrations/20251202000000_add_pointer_metrics.sql"),
-    },
-    EmbeddedMigration {
-        version: 20251203000000,
-        description: "20251203000000_add_goals.sql",
-        sql: include_str!("migrations/20251203000000_add_goals.sql"),
-    },
-];
+const SESSION_COLUMNS: &str = r#"
+    id, event_id, device_id, app_name, window_name, start_time, duration, category,
+    browser_url, browser_page_title, browser_notification_count,
+    browser_page_title_renamed, browser_page_title_category,
+    terminal_username, terminal_hostname, terminal_directory, terminal_project_name,
+    terminal_directory_renamed, terminal_directory_category,
+    editor_filename, editor_filepath, editor_project_path, editor_language,
+    editor_filename_renamed, editor_filename_category,
+    tmux_window_name, tmux_pane_count, terminal_multiplexer,
+    tmux_window_name_renamed, tmux_window_name_category,
+    ide_project_name, ide_file_open, ide_workspace,
+    parsed_data, parsing_success, is_afk, is_idle, idle_accumulation_secs,
+    keystroke_count, backspace_count, mouse_click_count, scroll_ticks, synced_at
+"#;
 
-/// PostgreSQL connection wrapper with embedded migrations and session CRUD.
+/// Embedded SQLite (WAL mode) database wrapper shared by the daemon, TUI, and web UI.
+#[derive(Clone)]
 pub struct Database {
-    pool: Pool,
+    pool: SqlitePool,
 }
 
 impl Database {
+    /// Open or create the SQLite database at `database_url` (e.g. `sqlite:///path/to/data.db?mode=rwc` or `sqlite::memory:`).
     pub async fn new(database_url: &str) -> Result<Self> {
-        let pool = PgPool::connect(database_url).await?;
+        let options = SqliteConnectOptions::from_str(database_url)?
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .busy_timeout(Duration::from_secs(5))
+            .foreign_keys(true);
 
-        Self::run_migrations(&pool).await?;
+        let pool = SqlitePoolOptions::new()
+            .max_connections(4)
+            .connect_with(options)
+            .await?;
+
+        // Extra low-overhead pragmas
+        sqlx::query("PRAGMA temp_store = MEMORY;").execute(&pool).await?;
+        sqlx::query("PRAGMA cache_size = -4000;").execute(&pool).await?; // ~4MB page cache
+
+        sqlx::raw_sql(SCHEMA_SQL).execute(&pool).await?;
 
         Ok(Self { pool })
     }
 
-    async fn run_migrations(pool: &Pool) -> Result<()> {
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
+    /// Register or update the local device entry.
+    pub async fn register_device(&self, device_id: &str, name: &str, os: &str) -> Result<()> {
         sqlx::query(
             r#"
-            CREATE TABLE IF NOT EXISTS _sqlx_migrations (
-                version BIGINT NOT NULL PRIMARY KEY,
-                description TEXT NOT NULL,
-                installed_on TIMESTAMPTZ NOT NULL DEFAULT now(),
-                success BOOLEAN NOT NULL,
-                checksum BYTEA NOT NULL,
-                execution_time BIGINT NOT NULL
-            )
+            INSERT INTO devices (id, name, os)
+            VALUES (?1, ?2, ?3)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                os = excluded.os,
+                last_seen_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
             "#,
         )
-        .execute(pool)
+        .bind(device_id)
+        .bind(name)
+        .bind(os)
+        .execute(&self.pool)
         .await?;
-
-        for migration in MIGRATIONS {
-            let already_applied: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = $1)"
-            )
-            .bind(migration.version)
-            .fetch_one(pool)
-            .await?;
-
-            if !already_applied {
-                use sha2::{Sha256, Digest};
-                let mut hasher = Sha256::new();
-                hasher.update(migration.sql.as_bytes());
-                let checksum = hasher.finalize().to_vec();
-
-                let start = std::time::Instant::now();
-                match sqlx::raw_sql(migration.sql).execute(pool).await {
-                    Ok(_) => {
-                        let execution_time = start.elapsed().as_millis() as i64;
-                        sqlx::query(
-                            r#"
-                            INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
-                            VALUES ($1, $2, true, $3, $4)
-                            "#,
-                        )
-                        .bind(migration.version)
-                        .bind(migration.description)
-                        .bind(&checksum)
-                        .bind(execution_time)
-                        .execute(pool)
-                        .await?;
-
-                        log::info!("Applied migration: {} ({}ms)", migration.description, execution_time);
-                    }
-                    Err(e) => {
-                        sqlx::query(
-                            r#"
-                            INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
-                            VALUES ($1, $2, false, $3, 0)
-                            "#,
-                        )
-                        .bind(migration.version)
-                        .bind(migration.description)
-                        .bind(&checksum)
-                        .execute(pool)
-                        .await
-                        .ok();
-
-                        return Err(anyhow::anyhow!("Migration failed: {}: {}", migration.description, e));
-                    }
-                }
-            }
-        }
-
         Ok(())
     }
 
+    pub async fn insert_session(&self, session: &Session) -> Result<i64> {
+        let event_id = session
+            .event_id
+            .clone()
+            .unwrap_or_else(|| Uuid::now_v7().to_string());
+        let start_time_ts = session.start_time.timestamp();
 
-
-    pub async fn insert_session(&self, session: &Session) -> Result<i32> {
-        let id: (i32,) = sqlx::query_as(
+        let result = sqlx::query(
             r#"
             INSERT INTO sessions (
-                app_name, window_name, start_time, duration, category,
+                event_id, device_id, app_name, window_name, start_time, start_time_ts, duration, category,
                 browser_url, browser_page_title, browser_notification_count,
                 browser_page_title_renamed, browser_page_title_category,
                 terminal_username, terminal_hostname, terminal_directory, terminal_project_name,
@@ -155,64 +99,54 @@ impl Database {
                 tmux_window_name_renamed, tmux_window_name_category,
                 ide_project_name, ide_file_open, ide_workspace,
                 parsed_data, parsing_success, is_afk, is_idle, idle_accumulation_secs,
-                keystroke_count, backspace_count, mouse_click_count, scroll_ticks
+                keystroke_count, backspace_count, mouse_click_count, scroll_ticks, synced_at
             ) VALUES (
-                $1, $2, $3, $4, $5,
-                $6, $7, $8,
-                $9, $10,
-                $11, $12, $13, $14,
-                $15, $16,
-                $17, $18, $19, $20,
-                $21, $22,
-                $23, $24, $25,
-                $26, $27,
-                $28, $29, $30,
-                $31, $32,
-                $33, $34, $35,
-                $36, $37,
-                $38, $39
-            ) RETURNING id
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                ?9, ?10, ?11, ?12, ?13,
+                ?14, ?15, ?16, ?17, ?18, ?19,
+                ?20, ?21, ?22, ?23, ?24, ?25,
+                ?26, ?27, ?28, ?29, ?30,
+                ?31, ?32, ?33,
+                ?34, ?35, ?36, ?37, ?38,
+                ?39, ?40, ?41, ?42, ?43
+            )
             "#,
         )
+        .bind(&event_id)
+        .bind(&session.device_id)
         .bind(&session.app_name)
         .bind(&session.window_name)
         .bind(session.start_time)
+        .bind(start_time_ts)
         .bind(session.duration)
         .bind(&session.category)
-        // Browser
         .bind(&session.browser_url)
         .bind(&session.browser_page_title)
         .bind(session.browser_notification_count)
         .bind(&session.browser_page_title_renamed)
         .bind(&session.browser_page_title_category)
-        // Terminal
         .bind(&session.terminal_username)
         .bind(&session.terminal_hostname)
         .bind(&session.terminal_directory)
         .bind(&session.terminal_project_name)
         .bind(&session.terminal_directory_renamed)
         .bind(&session.terminal_directory_category)
-        // Editor
         .bind(&session.editor_filename)
         .bind(&session.editor_filepath)
         .bind(&session.editor_project_path)
         .bind(&session.editor_language)
         .bind(&session.editor_filename_renamed)
         .bind(&session.editor_filename_category)
-        // Multiplexer
         .bind(&session.tmux_window_name)
         .bind(session.tmux_pane_count)
         .bind(&session.terminal_multiplexer)
         .bind(&session.tmux_window_name_renamed)
         .bind(&session.tmux_window_name_category)
-        // IDE
         .bind(&session.ide_project_name)
         .bind(&session.ide_file_open)
         .bind(&session.ide_workspace)
-        // Metadata
         .bind(&session.parsed_data)
         .bind(session.parsing_success)
-        // AFK tracking
         .bind(session.is_afk)
         .bind(session.is_idle)
         .bind(session.idle_accumulation_secs)
@@ -220,30 +154,35 @@ impl Database {
         .bind(session.backspace_count)
         .bind(session.mouse_click_count)
         .bind(session.scroll_ticks)
-        .fetch_one(&self.pool)
+        .bind(session.synced_at)
+        .execute(&self.pool)
         .await?;
-        Ok(id.0)
+
+        Ok(result.last_insert_rowid())
     }
 
     pub async fn update_session(&self, session: &Session) -> Result<()> {
-        let id = session.id.ok_or_else(|| anyhow::anyhow!("Cannot update session without ID"))?;
+        let id = session
+            .id
+            .ok_or_else(|| anyhow::anyhow!("Cannot update session without ID"))?;
+
         sqlx::query(
             r#"
             UPDATE sessions SET
-                app_name = $1, window_name = $2, duration = $3, category = $4,
-                browser_url = $5, browser_page_title = $6, browser_notification_count = $7,
-                browser_page_title_renamed = $8, browser_page_title_category = $9,
-                terminal_username = $10, terminal_hostname = $11, terminal_directory = $12, terminal_project_name = $13,
-                terminal_directory_renamed = $14, terminal_directory_category = $15,
-                editor_filename = $16, editor_filepath = $17, editor_project_path = $18, editor_language = $19,
-                editor_filename_renamed = $20, editor_filename_category = $21,
-                tmux_window_name = $22, tmux_pane_count = $23, terminal_multiplexer = $24,
-                tmux_window_name_renamed = $25, tmux_window_name_category = $26,
-                ide_project_name = $27, ide_file_open = $28, ide_workspace = $29,
-                parsed_data = $30, parsing_success = $31, is_afk = $32, is_idle = $33, idle_accumulation_secs = $34,
-                keystroke_count = $35, backspace_count = $36,
-                mouse_click_count = $37, scroll_ticks = $38
-            WHERE id = $39
+                app_name = ?1, window_name = ?2, duration = ?3, category = ?4,
+                browser_url = ?5, browser_page_title = ?6, browser_notification_count = ?7,
+                browser_page_title_renamed = ?8, browser_page_title_category = ?9,
+                terminal_username = ?10, terminal_hostname = ?11, terminal_directory = ?12, terminal_project_name = ?13,
+                terminal_directory_renamed = ?14, terminal_directory_category = ?15,
+                editor_filename = ?16, editor_filepath = ?17, editor_project_path = ?18, editor_language = ?19,
+                editor_filename_renamed = ?20, editor_filename_category = ?21,
+                tmux_window_name = ?22, tmux_pane_count = ?23, terminal_multiplexer = ?24,
+                tmux_window_name_renamed = ?25, tmux_window_name_category = ?26,
+                ide_project_name = ?27, ide_file_open = ?28, ide_workspace = ?29,
+                parsed_data = ?30, parsing_success = ?31, is_afk = ?32, is_idle = ?33, idle_accumulation_secs = ?34,
+                keystroke_count = ?35, backspace_count = ?36,
+                mouse_click_count = ?37, scroll_ticks = ?38, synced_at = NULL
+            WHERE id = ?39
             "#,
         )
         .bind(&session.app_name)
@@ -287,47 +226,143 @@ impl Database {
         .bind(id)
         .execute(&self.pool)
         .await?;
+
         Ok(())
     }
 
+    pub async fn get_latest_session(&self) -> Result<Option<Session>> {
+        let query = format!(
+            "SELECT {} FROM sessions ORDER BY start_time_ts DESC, id DESC LIMIT 1",
+            SESSION_COLUMNS
+        );
+        let session = sqlx::query_as::<_, Session>(&query)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(session)
+    }
+
     pub async fn get_recent_sessions(&self, limit: i64) -> Result<Vec<Session>> {
-        let sessions = sqlx::query_as::<_, Session>(
-            r#"
-            SELECT
-                id, app_name, window_name, start_time, duration, category,
-                browser_url, browser_page_title, browser_notification_count,
-                browser_page_title_renamed, browser_page_title_category,
-                terminal_username, terminal_hostname, terminal_directory, terminal_project_name,
-                terminal_directory_renamed, terminal_directory_category,
-                editor_filename, editor_filepath, editor_project_path, editor_language,
-                editor_filename_renamed, editor_filename_category,
-                tmux_window_name, tmux_pane_count, terminal_multiplexer,
-                tmux_window_name_renamed, tmux_window_name_category,
-                ide_project_name, ide_file_open, ide_workspace,
-                parsed_data, parsing_success, is_afk, is_idle, idle_accumulation_secs,
-                keystroke_count, backspace_count, mouse_click_count, scroll_ticks
-            FROM sessions
-            ORDER BY start_time DESC
-            LIMIT $1
-            "#,
-        )
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await?;
+        let query = format!(
+            "SELECT {} FROM sessions ORDER BY start_time_ts DESC, id DESC LIMIT ?1",
+            SESSION_COLUMNS
+        );
+        let sessions = sqlx::query_as::<_, Session>(&query)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?;
         Ok(sessions)
     }
 
     pub async fn get_app_usage(&self) -> Result<Vec<(String, i64)>> {
         let rows: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT app_name, SUM(duration)::BIGINT as total_duration FROM sessions WHERE is_afk IS NOT TRUE AND is_idle IS NOT TRUE GROUP BY app_name ORDER BY total_duration DESC",
+            "SELECT app_name, COALESCE(SUM(duration), 0) AS total_duration \
+             FROM sessions \
+             WHERE COALESCE(is_afk, 0) = 0 AND COALESCE(is_idle, 0) = 0 \
+             GROUP BY app_name ORDER BY total_duration DESC",
         )
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)
     }
 
-    pub async fn rename_app_with_category(&self, old_name: &str, new_name: &str, category: &str) -> Result<()> {
-        sqlx::query("UPDATE sessions SET app_name = $1, category = $2 WHERE app_name = $3")
+    pub async fn get_daily_usage(&self) -> Result<Vec<(String, i64)>> {
+        let today_start_ts = Self::local_day_start_ts(0);
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT app_name, COALESCE(SUM(duration), 0) AS total_duration \
+             FROM sessions \
+             WHERE start_time_ts >= ?1 AND COALESCE(is_afk, 0) = 0 AND COALESCE(is_idle, 0) = 0 \
+             GROUP BY app_name ORDER BY total_duration DESC",
+        )
+        .bind(today_start_ts)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn get_sessions_since(&self, since_ts: i64) -> Result<Vec<Session>> {
+        let query = format!(
+            "SELECT {} FROM sessions \
+             WHERE start_time_ts >= ?1 AND COALESCE(is_afk, 0) = 0 AND COALESCE(is_idle, 0) = 0 \
+             ORDER BY start_time_ts DESC, id DESC",
+            SESSION_COLUMNS
+        );
+        let rows = sqlx::query_as::<_, Session>(&query)
+            .bind(since_ts)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows)
+    }
+
+    pub async fn get_daily_sessions(&self) -> Result<Vec<Session>> {
+        self.get_sessions_since(Self::local_day_start_ts(0)).await
+    }
+
+    pub async fn get_weekly_sessions(&self) -> Result<Vec<Session>> {
+        self.get_sessions_since(Self::local_day_start_ts(6)).await
+    }
+
+    pub async fn get_monthly_sessions(&self) -> Result<Vec<Session>> {
+        self.get_sessions_since(Self::local_day_start_ts(29)).await
+    }
+
+    pub async fn get_daily_goal_minutes(&self) -> Result<i64> {
+        let row: Option<(i64,)> =
+            sqlx::query_as("SELECT target_minutes FROM daily_goals ORDER BY id DESC LIMIT 1")
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.map(|(m,)| m).unwrap_or(120))
+    }
+
+    pub async fn set_daily_goal_minutes(&self, target_minutes: i64) -> Result<()> {
+        sqlx::query("INSERT INTO daily_goals (target_minutes) VALUES (?1)")
+            .bind(target_minutes)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn get_today_total_minutes(&self) -> Result<i64> {
+        let today_start_ts = Self::local_day_start_ts(0);
+        let row: (i64,) = sqlx::query_as(
+            "SELECT COALESCE(SUM(duration), 0) FROM sessions \
+             WHERE start_time_ts >= ?1 AND COALESCE(is_afk, 0) = 0 AND COALESCE(is_idle, 0) = 0",
+        )
+        .bind(today_start_ts)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.0 / 60)
+    }
+
+    pub async fn get_daily_totals_last_n(&self, days: i64) -> Result<Vec<(NaiveDate, i64)>> {
+        let start_ts = Self::local_day_start_ts(days.saturating_sub(1));
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT date(start_time_ts, 'unixepoch', 'localtime') AS d, COALESCE(SUM(duration), 0) \
+             FROM sessions \
+             WHERE start_time_ts >= ?1 AND COALESCE(is_afk, 0) = 0 AND COALESCE(is_idle, 0) = 0 \
+             GROUP BY d",
+        )
+        .bind(start_ts)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for (date_str, secs) in rows {
+            if let Ok(d) = NaiveDate::parse_from_str(&date_str, "%Y-%m-%d") {
+                out.push((d, secs / 60));
+            }
+        }
+        Ok(out)
+    }
+
+    // --- Renames & Categories ---
+
+    pub async fn rename_app_with_category(
+        &self,
+        old_name: &str,
+        new_name: &str,
+        category: &str,
+    ) -> Result<()> {
+        sqlx::query("UPDATE sessions SET app_name = ?1, category = ?2 WHERE app_name = ?3")
             .bind(new_name)
             .bind(category)
             .bind(old_name)
@@ -337,7 +372,7 @@ impl Database {
     }
 
     pub async fn update_app_category(&self, app_name: &str, category: &str) -> Result<()> {
-        sqlx::query("UPDATE sessions SET category = $1 WHERE app_name = $2")
+        sqlx::query("UPDATE sessions SET category = ?1 WHERE app_name = ?2")
             .bind(category)
             .bind(app_name)
             .execute(&self.pool)
@@ -346,83 +381,100 @@ impl Database {
     }
 
     pub async fn rename_browser_page_title(&self, old_title: &str, new_title: &str) -> Result<()> {
-        sqlx::query("UPDATE sessions SET browser_page_title_renamed = $1 WHERE browser_page_title = $2")
-            .bind(new_title)
-            .bind(old_title)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "UPDATE sessions SET browser_page_title_renamed = ?1 WHERE browser_page_title = ?2",
+        )
+        .bind(new_title)
+        .bind(old_title)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
     pub async fn categorize_browser_page_title(&self, title: &str, category: &str) -> Result<()> {
-        let result = sqlx::query("UPDATE sessions SET browser_page_title_category = $1 WHERE browser_page_title = $2")
-            .bind(category)
-            .bind(title)
-            .execute(&self.pool)
-            .await?;
-        log::info!("Updated browser_page_title_category: title='{}', category='{}', rows_affected={}", title, category, result.rows_affected());
+        sqlx::query(
+            "UPDATE sessions SET browser_page_title_category = ?1 WHERE browser_page_title = ?2",
+        )
+        .bind(category)
+        .bind(title)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
     pub async fn rename_terminal_directory(&self, old_dir: &str, new_dir: &str) -> Result<()> {
-        sqlx::query("UPDATE sessions SET terminal_directory_renamed = $1 WHERE terminal_directory = $2")
-            .bind(new_dir)
-            .bind(old_dir)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "UPDATE sessions SET terminal_directory_renamed = ?1 WHERE terminal_directory = ?2",
+        )
+        .bind(new_dir)
+        .bind(old_dir)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
     pub async fn categorize_terminal_directory(&self, dir: &str, category: &str) -> Result<()> {
-        sqlx::query("UPDATE sessions SET terminal_directory_category = $1 WHERE terminal_directory = $2")
-            .bind(category)
-            .bind(dir)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "UPDATE sessions SET terminal_directory_category = ?1 WHERE terminal_directory = ?2",
+        )
+        .bind(category)
+        .bind(dir)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
     pub async fn rename_editor_filename(&self, old_filename: &str, new_filename: &str) -> Result<()> {
-        sqlx::query("UPDATE sessions SET editor_filename_renamed = $1 WHERE editor_filename = $2")
-            .bind(new_filename)
-            .bind(old_filename)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "UPDATE sessions SET editor_filename_renamed = ?1 WHERE editor_filename = ?2",
+        )
+        .bind(new_filename)
+        .bind(old_filename)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
     pub async fn categorize_editor_filename(&self, filename: &str, category: &str) -> Result<()> {
-        sqlx::query("UPDATE sessions SET editor_filename_category = $1 WHERE editor_filename = $2")
-            .bind(category)
-            .bind(filename)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "UPDATE sessions SET editor_filename_category = ?1 WHERE editor_filename = ?2",
+        )
+        .bind(category)
+        .bind(filename)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
     pub async fn rename_tmux_window_name(&self, old_name: &str, new_name: &str) -> Result<()> {
-        sqlx::query("UPDATE sessions SET tmux_window_name_renamed = $1 WHERE tmux_window_name = $2")
-            .bind(new_name)
-            .bind(old_name)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "UPDATE sessions SET tmux_window_name_renamed = ?1 WHERE tmux_window_name = ?2",
+        )
+        .bind(new_name)
+        .bind(old_name)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
     pub async fn categorize_tmux_window_name(&self, name: &str, category: &str) -> Result<()> {
-        sqlx::query("UPDATE sessions SET tmux_window_name_category = $1 WHERE tmux_window_name = $2")
-            .bind(category)
-            .bind(name)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "UPDATE sessions SET tmux_window_name_category = ?1 WHERE tmux_window_name = ?2",
+        )
+        .bind(category)
+        .bind(name)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
     pub async fn get_app_category_by_name(&self, app_name: &str) -> Result<Option<String>> {
-        let category: Option<(String,)> = sqlx::query_as("SELECT category FROM sessions WHERE app_name = $1 AND category IS NOT NULL LIMIT 1")
-            .bind(app_name)
-            .fetch_optional(&self.pool)
-            .await?;
+        let category: Option<(String,)> = sqlx::query_as(
+            "SELECT category FROM sessions WHERE app_name = ?1 AND category IS NOT NULL ORDER BY id DESC LIMIT 1",
+        )
+        .bind(app_name)
+        .fetch_optional(&self.pool)
+        .await?;
         Ok(category.map(|(c,)| c))
     }
 
@@ -430,10 +482,11 @@ impl Database {
         sqlx::query(
             r#"
             INSERT INTO app_renames (original_app_name, renamed_app_name)
-            VALUES ($1, $2)
-            ON CONFLICT (original_app_name)
-            DO UPDATE SET renamed_app_name = $2, updated_at = CURRENT_TIMESTAMP
-            "#
+            VALUES (?1, ?2)
+            ON CONFLICT(original_app_name) DO UPDATE SET
+                renamed_app_name = excluded.renamed_app_name,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+            "#,
         )
         .bind(original_app_name)
         .bind(renamed_app_name)
@@ -442,10 +495,9 @@ impl Database {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub async fn get_app_rename(&self, original_app_name: &str) -> Result<Option<String>> {
         let rename: Option<(String,)> = sqlx::query_as(
-            "SELECT renamed_app_name FROM app_renames WHERE original_app_name = $1"
+            "SELECT renamed_app_name FROM app_renames WHERE original_app_name = ?1",
         )
         .bind(original_app_name)
         .fetch_optional(&self.pool)
@@ -453,9 +505,80 @@ impl Database {
         Ok(rename.map(|(r,)| r))
     }
 
+    pub async fn apply_renames_and_categories(&self, session: &mut Session) -> Result<()> {
+        if let Some(renamed_app_name) = self.get_app_rename(&session.app_name).await? {
+            session.app_name = renamed_app_name;
+        }
+        if let Some(existing_cat) = self.get_app_category_by_name(&session.app_name).await? {
+            session.category = Some(existing_cat);
+        }
+
+        if let Some(title) = &session.browser_page_title {
+            let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+                "SELECT browser_page_title_renamed, browser_page_title_category \
+                 FROM sessions WHERE browser_page_title = ?1 \
+                 AND (browser_page_title_renamed IS NOT NULL OR browser_page_title_category IS NOT NULL) \
+                 ORDER BY id DESC LIMIT 1",
+            )
+            .bind(title)
+            .fetch_optional(&self.pool)
+            .await?;
+            if let Some((ren, cat)) = row {
+                session.browser_page_title_renamed = ren;
+                session.browser_page_title_category = cat;
+            }
+        }
+        if let Some(dir) = &session.terminal_directory {
+            let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+                "SELECT terminal_directory_renamed, terminal_directory_category \
+                 FROM sessions WHERE terminal_directory = ?1 \
+                 AND (terminal_directory_renamed IS NOT NULL OR terminal_directory_category IS NOT NULL) \
+                 ORDER BY id DESC LIMIT 1",
+            )
+            .bind(dir)
+            .fetch_optional(&self.pool)
+            .await?;
+            if let Some((ren, cat)) = row {
+                session.terminal_directory_renamed = ren;
+                session.terminal_directory_category = cat;
+            }
+        }
+        if let Some(filename) = &session.editor_filename {
+            let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+                "SELECT editor_filename_renamed, editor_filename_category \
+                 FROM sessions WHERE editor_filename = ?1 \
+                 AND (editor_filename_renamed IS NOT NULL OR editor_filename_category IS NOT NULL) \
+                 ORDER BY id DESC LIMIT 1",
+            )
+            .bind(filename)
+            .fetch_optional(&self.pool)
+            .await?;
+            if let Some((ren, cat)) = row {
+                session.editor_filename_renamed = ren;
+                session.editor_filename_category = cat;
+            }
+        }
+        if let Some(name) = &session.tmux_window_name {
+            let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+                "SELECT tmux_window_name_renamed, tmux_window_name_category \
+                 FROM sessions WHERE tmux_window_name = ?1 \
+                 AND (tmux_window_name_renamed IS NOT NULL OR tmux_window_name_category IS NOT NULL) \
+                 ORDER BY id DESC LIMIT 1",
+            )
+            .bind(name)
+            .fetch_optional(&self.pool)
+            .await?;
+            if let Some((ren, cat)) = row {
+                session.tmux_window_name_renamed = ren;
+                session.tmux_window_name_category = cat;
+            }
+        }
+
+        Ok(())
+    }
+
     pub async fn fix_old_categories(&self) -> Result<()> {
-        // Fix any sessions with old category names that should be Development
-        sqlx::query("UPDATE sessions SET category = $1 WHERE category IN ($2, $3)")
+        sqlx::query("UPDATE sessions SET category = ?1 WHERE category IN (?2, ?3)")
             .bind("💻 Development")
             .bind("🖥️  Terminal")
             .bind("📝 Editor")
@@ -464,148 +587,10 @@ impl Database {
         Ok(())
     }
 
-    pub async fn get_daily_usage(&self) -> Result<Vec<(String, i64)>> {
-        // Get local midnight (start of today in local timezone)
-        let now = chrono::Local::now();
-        let today_start = now.date_naive().and_hms_opt(0, 0, 0).unwrap().and_local_timezone(chrono::Local).unwrap();
-
-        let rows: Vec<(String, Option<i64>)> = sqlx::query_as(
-            "SELECT app_name, SUM(duration)::bigint as total_duration FROM sessions WHERE start_time >= $1 AND is_afk IS NOT TRUE AND is_idle IS NOT TRUE GROUP BY app_name ORDER BY total_duration DESC"
-        )
-        .bind(today_start)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows.into_iter().map(|(app_name, total_duration)| (app_name, total_duration.unwrap_or(0))).collect())
-    }
-
-    pub async fn get_daily_sessions(&self) -> Result<Vec<Session>> {
-        // Get local midnight (start of today in local timezone)
-        let now = chrono::Local::now();
-        let today_start = now.date_naive().and_hms_opt(0, 0, 0).unwrap().and_local_timezone(chrono::Local).unwrap();
-
-        let rows = sqlx::query_as::<_, Session>(
-            r#"
-            SELECT
-                id, app_name, window_name, start_time, duration, category,
-                browser_url, browser_page_title, browser_notification_count,
-                browser_page_title_renamed, browser_page_title_category,
-                terminal_username, terminal_hostname, terminal_directory, terminal_project_name,
-                terminal_directory_renamed, terminal_directory_category,
-                editor_filename, editor_filepath, editor_project_path, editor_language,
-                editor_filename_renamed, editor_filename_category,
-                tmux_window_name, tmux_pane_count, terminal_multiplexer,
-                tmux_window_name_renamed, tmux_window_name_category,
-                ide_project_name, ide_file_open, ide_workspace,
-                parsed_data, parsing_success, is_afk, is_idle, idle_accumulation_secs,
-                keystroke_count, backspace_count, mouse_click_count, scroll_ticks
-            FROM sessions
-            WHERE start_time >= $1 AND is_afk IS NOT TRUE AND is_idle IS NOT TRUE
-            ORDER BY start_time DESC
-            "#,
-        )
-        .bind(today_start)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows)
-    }
-
-    pub async fn get_weekly_sessions(&self) -> Result<Vec<Session>> {
-        // Get local midnight 7 days ago (start of week in local timezone)
-        let now = chrono::Local::now();
-        let today_start = now.date_naive().and_hms_opt(0, 0, 0).unwrap().and_local_timezone(chrono::Local).unwrap();
-        let week_start = today_start - chrono::Duration::days(6);
-
-        let rows = sqlx::query_as::<_, Session>(
-            r#"
-            SELECT
-                id, app_name, window_name, start_time, duration, category,
-                browser_url, browser_page_title, browser_notification_count,
-                browser_page_title_renamed, browser_page_title_category,
-                terminal_username, terminal_hostname, terminal_directory, terminal_project_name,
-                terminal_directory_renamed, terminal_directory_category,
-                editor_filename, editor_filepath, editor_project_path, editor_language,
-                editor_filename_renamed, editor_filename_category,
-                tmux_window_name, tmux_pane_count, terminal_multiplexer,
-                tmux_window_name_renamed, tmux_window_name_category,
-                ide_project_name, ide_file_open, ide_workspace,
-                parsed_data, parsing_success, is_afk, is_idle, idle_accumulation_secs,
-                keystroke_count, backspace_count, mouse_click_count, scroll_ticks
-            FROM sessions
-            WHERE start_time >= $1 AND is_afk IS NOT TRUE AND is_idle IS NOT TRUE
-            ORDER BY start_time DESC
-            "#,
-        )
-        .bind(week_start)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows)
-    }
-
-    pub async fn get_monthly_sessions(&self) -> Result<Vec<Session>> {
-        // Get local midnight 30 days ago (start of month in local timezone)
-        let now = chrono::Local::now();
-        let today_start = now.date_naive().and_hms_opt(0, 0, 0).unwrap().and_local_timezone(chrono::Local).unwrap();
-        let month_start = today_start - chrono::Duration::days(29);
-
-        let rows = sqlx::query_as::<_, Session>(
-            r#"
-            SELECT
-                id, app_name, window_name, start_time, duration, category,
-                browser_url, browser_page_title, browser_notification_count,
-                browser_page_title_renamed, browser_page_title_category,
-                terminal_username, terminal_hostname, terminal_directory, terminal_project_name,
-                terminal_directory_renamed, terminal_directory_category,
-                editor_filename, editor_filepath, editor_project_path, editor_language,
-                editor_filename_renamed, editor_filename_category,
-                tmux_window_name, tmux_pane_count, terminal_multiplexer,
-                tmux_window_name_renamed, tmux_window_name_category,
-                ide_project_name, ide_file_open, ide_workspace,
-                parsed_data, parsing_success, is_afk, is_idle, idle_accumulation_secs,
-                keystroke_count, backspace_count, mouse_click_count, scroll_ticks
-            FROM sessions
-            WHERE start_time >= $1 AND is_afk IS NOT TRUE AND is_idle IS NOT TRUE
-            ORDER BY start_time DESC
-            "#,
-        )
-        .bind(month_start)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows)
-    }
-    pub async fn get_daily_goal_minutes(&self) -> Result<i64> {
-        let row: Option<(i64,)> = sqlx::query_as("SELECT target_minutes FROM daily_goals ORDER BY id DESC LIMIT 1")
-            .fetch_optional(&self.pool)
-            .await?;
-        Ok(row.map(|(m,)| m).unwrap_or(120))
-    }
-
-    pub async fn get_today_total_minutes(&self) -> Result<i64> {
-        let now = chrono::Local::now();
-        let today_start = now.date_naive().and_hms_opt(0, 0, 0).unwrap().and_local_timezone(chrono::Local).unwrap();
-        let row: (Option<i64>,) = sqlx::query_as(
-            "SELECT COALESCE(SUM(duration),0)::bigint FROM sessions WHERE start_time >= $1 AND is_afk IS NOT TRUE AND is_idle IS NOT TRUE"
-        )
-        .bind(today_start)
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(row.0.unwrap_or(0) / 60)
-    }
-
-    pub async fn get_daily_totals_last_n(&self, days: i64) -> Result<Vec<(chrono::NaiveDate, i64)>> {
-        let now = chrono::Local::now();
-        let start = (now.date_naive() - chrono::Duration::days(days - 1)).and_hms_opt(0,0,0).unwrap().and_local_timezone(chrono::Local).unwrap();
-        let rows: Vec<(chrono::NaiveDate, Option<i64>)> = sqlx::query_as(
-            "SELECT (start_time AT TIME ZONE 'local')::date AS d, COALESCE(SUM(duration),0)::bigint FROM sessions WHERE start_time >= $1 AND is_afk IS NOT TRUE AND is_idle IS NOT TRUE GROUP BY d"
-        )
-        .bind(start)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows.into_iter().map(|(d,m)| (d, m.unwrap_or(0)/60)).collect())
-    }
-
     pub async fn get_custom_categories(&self) -> Result<Vec<String>> {
         let categories: Vec<(String,)> = sqlx::query_as(
-            "SELECT DISTINCT category FROM sessions WHERE category IS NOT NULL AND category NOT IN ($1, $2, $3, $4, $5, $6, $7, $8)"
+            "SELECT DISTINCT category FROM sessions WHERE category IS NOT NULL \
+             AND category NOT IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )
         .bind("💻 Development")
         .bind("🌐 Browsing")
@@ -619,6 +604,16 @@ impl Database {
         .await?;
         Ok(categories.into_iter().map(|(c,)| c).collect())
     }
+
+    fn local_day_start_ts(days_ago: i64) -> i64 {
+        let now = Local::now();
+        let target_date = now.date_naive() - chrono::Duration::days(days_ago);
+        target_date
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_local_timezone(Local)
+            .earliest()
+            .unwrap_or(now)
+            .timestamp()
+    }
 }
-
-
